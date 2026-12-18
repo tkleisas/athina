@@ -1,0 +1,33 @@
+[info] cohere_v2: weights memory-mapped: 502.2 MiB in CPU_Mapped
+[info] cohere_v2: quantized weights: pre-encode depthwise convs use the direct op on the CPU
+[debug] cohere_v2: packed (aliased, no copy): encoder qkv 24/24, gate+up 48/48; decoder qkv 4/4, gate+up 4/4
+[debug] cohere_v2@629: sched buffer CPU -> 47.4 MB
+[debug] cohere_v2@629: sched buffer CPU -> 54.7 MB
+[debug] cohere_v2@629: sched buffer CPU -> 70.2 MB
+[debug] cohere_v2@629: sched buffer CPU -> 114.2 MB
+[debug] cohere_v2@629: sched buffer CPU -> 96.3 MB
+[debug] cohere_v2@629: sched buffer CPU -> 88.4 MB
+[debug] cohere_v2@629: sched buffer CPU -> 86.8 MB
+[debug] cohere_v2@629: sched buffer CPU -> 90.1 MB
+[debug] cohere_v2@629: sched buffer CPU -> 48.1 MB
+[debug] cohere_v2@629: sched buffer CPU -> 98.6 MB
+[debug] cohere_v2@629: sched buffer CPU -> 66.5 MB
+[debug] cohere_v2@629: sched buffer CPU -> 85.6 MB
+[debug] cohere_v2@629: sched buffer CPU -> 112.8 MB
+[debug] cohere_v2@629: sched buffer CPU -> 80.3 MB
+[debug] cohere_v2@629: sched buffer CPU -> 49.0 MB
+[debug] cohere_v2@629: sched buffer CPU -> 45.7 MB
+[debug] cohere_v2@629: sched buffer CPU -> 124.0 MB
+[debug] cohere_v2@629: sched buffer CPU -> 80.3 MB
+[debug] cohere_v2@629: sched buffer CPU -> 53.9 MB
+[debug] cohere_v2@629: sched buffer CPU -> 78.3 MB
+[debug] cohere_v2@629: sched buffer CPU -> 105.1 MB
+[debug] cohere_v2@629: sched buffer CPU -> 76.7 MB
+[debug] cohere_v2@629: sched buffer CPU -> 64.0 MB
+[debug] cohere_v2@629: sched buffer CPU -> 38.8 MB
+[debug] cohere_v2@629: sched buffer CPU -> 83.5 MB
+[debug] cohere_v2@629: sched buffer CPU -> 57.9 MB
+[debug] cohere_v2@629: sched buffer CPU -> 93.7 MB
+[debug] cohere_v2@629: sched buffer CPU -> 107.7 MB
+[debug] cohere_v2@629: sched buffer CPU -> 114.5 MB
+[debug] cohere_v2@629: sched buffer CPU -> 44.9 MB

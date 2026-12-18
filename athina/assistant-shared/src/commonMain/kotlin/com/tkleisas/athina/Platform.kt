@@ -1,0 +1,92 @@
+package com.tkleisas.athina
+
+import androidx.compose.runtime.Composable
+import com.tkleisas.athina.speech.core.DeviceLocation
+import com.tkleisas.athina.speech.core.PcmAudio
+
+class PickedAudio(
+    val name: String,
+    val samples: FloatArray,
+    val originalSampleRate: Int,
+) {
+    val durationSeconds: Double get() = samples.size / 16_000.0
+}
+
+/** Everything that necessarily differs between Android and the Linux desktop. */
+interface SpeechPlatform {
+    val displayName: String
+    val defaultThreads: Int
+    /** Android ships the compact int8 Supertonic weights; desktop prefers fp32. */
+    val preferInt8Tts: Boolean
+
+    /** Writable app data directory (settings, memory store). */
+    fun dataDir(): String
+
+    /** Where the app looks for the STT model, shown in the UI as a hint. */
+    fun sttLocationHint(): String
+
+    /** Existing default STT model path, or null if none is present. */
+    fun suggestedSttModelPath(): String?
+
+    /** Opens a file picker and returns the local path of the chosen GGUF (copying it on Android if needed). */
+    suspend fun pickSttModelFile(): String?
+
+    /** Where the app looks for the Supertonic 3 TTS folder. */
+    fun ttsLocationHint(): String
+
+    /** Existing Supertonic 3 TTS model directory, or null if none is present. */
+    fun suggestedTtsDir(): String?
+
+    /** Where the app looks for the on-device LLM GGUF (Qwen3.5-2B). */
+    fun llmLocationHint(): String
+
+    /** Existing on-device LLM GGUF, or null if none is present. */
+    fun suggestedLlmModelPath(): String?
+
+    /** Opens a file picker, decodes the chosen WAV and returns 16 kHz mono samples. */
+    suspend fun pickAudioFile(): PickedAudio?
+
+    fun startRecording(
+        onLevel: (Float) -> Unit,
+        onFinished: (FloatArray) -> Unit,
+        onError: (String) -> Unit,
+    )
+
+    fun stopRecording()
+
+    fun cancelRecording()
+
+    /** Plays mono audio and suspends until playback ends or is stopped. */
+    suspend fun playPcm(audio: PcmAudio)
+
+    /** Interrupts the current [playPcm] call, if any. */
+    fun stopPlayback()
+
+    fun copyToClipboard(text: String): Boolean
+
+    fun nowLabel(): String
+
+    /** Posts a platform notification (Android notification shade; no-op on desktop). */
+    fun notify(title: String, text: String) {}
+
+    /** Requests notification permission if needed (Android 13+); safe no-op elsewhere. */
+    fun ensureNotificationPermission() {}
+
+    /** Whether approximate device location is available on this platform. */
+    val supportsLocation: Boolean get() = false
+
+    /** True when location access is already available without prompting. */
+    fun hasLocationPermission(): Boolean = false
+
+    /**
+     * Returns the device's approximate location, prompting for permission on Android if
+     * needed and waiting briefly for a fix. Returns null when unavailable or denied.
+     */
+    suspend fun currentLocation(): DeviceLocation? = null
+
+    /** Shown under the Location context toggle when no location is cached yet. */
+    fun locationHint(): String = "Location is not available on ${displayName}."
+}
+
+@Composable
+expect fun rememberSpeechPlatform(): SpeechPlatform

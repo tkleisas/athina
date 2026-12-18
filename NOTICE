@@ -1,0 +1,12 @@
+Athina (Αθηνά)
+Copyright 2026 Tasos Kleisas
+
+This repository is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It includes or builds against third-party open-source software, including llama.cpp,
+transcribe.cpp, ONNX Runtime, Kotlin, Compose Multiplatform, AndroidX, and kotlinx
+libraries. See THIRD_PARTY_NOTICES.md for attribution and license details.
+
+Model weights, evaluation audio, and third-party engine checkouts are not part of
+this repository; their own licenses and terms apply (see THIRD_PARTY_NOTICES.md and
+the README files).

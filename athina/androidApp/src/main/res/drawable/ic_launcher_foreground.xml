@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Rounded accent tile -->
+    <path
+        android:fillColor="#64E8D3"
+        android:pathData="M42,26 L66,26 A16,16 0 0 1 82,42 L82,66 A16,16 0 0 1 66,82 L42,82 A16,16 0 0 1 26,66 L26,42 A16,16 0 0 1 42,26 Z" />
+    <!-- Waveform bars -->
+    <path
+        android:fillColor="#05211F"
+        android:pathData="M39,48 A2,2 0 0 1 41,46 A2,2 0 0 1 43,48 L43,60 A2,2 0 0 1 41,62 A2,2 0 0 1 39,60 Z" />
+    <path
+        android:fillColor="#05211F"
+        android:pathData="M47,41 A2,2 0 0 1 49,39 A2,2 0 0 1 51,41 L51,67 A2,2 0 0 1 49,69 A2,2 0 0 1 47,67 Z" />
+    <path
+        android:fillColor="#05211F"
+        android:pathData="M55,35 A2,2 0 0 1 57,33 A2,2 0 0 1 59,35 L59,73 A2,2 0 0 1 57,75 A2,2 0 0 1 55,73 Z" />
+    <path
+        android:fillColor="#05211F"
+        android:pathData="M63,43 A2,2 0 0 1 65,41 A2,2 0 0 1 67,43 L67,65 A2,2 0 0 1 65,67 A2,2 0 0 1 63,65 Z" />
+    <path
+        android:fillColor="#05211F"
+        android:pathData="M71,49 A2,2 0 0 1 73,47 A2,2 0 0 1 75,49 L75,59 A2,2 0 0 1 73,61 A2,2 0 0 1 71,59 Z" />
+</vector>

@@ -1,0 +1,53 @@
+# Local models, datasets, generated audio, third-party engine checkouts, and Python envs
+/models/
+/audio/
+/voice-audition/
+/engines/
+/tokenizer/
+/build-transcribe/
+/.venv/
+
+# Weight / audio binaries (never commit these)
+*.gguf
+*.onnx
+*.safetensors
+*.wav
+*.ulaw
+
+# Gradle, Kotlin, Android, and native build outputs
+.gradle/
+.kotlin/
+build/
+local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+*.o
+*.obj
+*.so
+*.a
+*.dylib
+*.dll
+*.hprof
+.cxx/
+captures/
+
+# IDE / OS
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local secrets / signing files
+.env
+.env.*
+*.jks
+*.keystore
