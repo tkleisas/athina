@@ -159,7 +159,7 @@ private fun WideContent(controller: AppController, platform: SpeechPlatform, sta
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
                 SttModelCard(controller, platform, state)
-                InputCard(controller, state)
+                InputCard(controller, platform, state)
                 VoiceCard(controller, platform, state)
                 AgentCard(controller, platform, state)
                 OptionsCard(controller, state)
@@ -190,7 +190,7 @@ private fun NarrowContent(controller: AppController, platform: SpeechPlatform, s
                 item(key = "error") { ErrorBanner(message, controller::dismissError) }
             }
             item(key = "model") { SttModelCard(controller, platform, state) }
-            item(key = "input") { InputCard(controller, state) }
+            item(key = "input") { InputCard(controller, platform, state) }
             item(key = "transcript") {
                 TranscriptCard(controller, state, Modifier.fillMaxWidth().height(680.dp))
             }
@@ -554,7 +554,7 @@ private fun AgentCard(controller: AppController, platform: SpeechPlatform, state
         Spacer(Modifier.height(10.dp))
         ToggleRow(
             title = "Use an LLM agent",
-            description = "Run tools (time, location, memory) and answer through the selected model. Turn off to only echo transcripts.",
+            description = "Run tools (time, location, memory, web) and answer through the selected model. Turn off to only echo transcripts.",
             checked = state.agentEnabled,
             onCheckedChange = controller::setAgentEnabled,
         )
@@ -749,7 +749,7 @@ private fun LocalLlmSummary(controller: AppController, platform: SpeechPlatform,
         Column(Modifier.padding(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    text = "On-device · ${profile.model.ifBlank { "Qwen3.5-2B" }}",
+                    text = "On-device · ${localPath?.let { File(it).nameWithoutExtension } ?: profile.model.ifBlank { "Qwen3.5-2B" }}",
                     style = MaterialTheme.typography.titleSmall,
                     color = AppColors.TextPrimary,
                     modifier = Modifier.weight(1f),
@@ -770,7 +770,7 @@ private fun LocalLlmSummary(controller: AppController, platform: SpeechPlatform,
             }
             Spacer(Modifier.height(5.dp))
             Text(
-                text = "Embedded llama.cpp inside Athina — no server, no network. Tools: date/time, location, long-term memory.",
+                text = "Embedded llama.cpp inside Athina — local model, local STT/TTS. Web tools use the network only when called. Tools: date/time, location, memory, web search & page reader.",
                 style = MaterialTheme.typography.bodySmall,
                 color = AppColors.TextSecondary,
             )
@@ -782,6 +782,26 @@ private fun LocalLlmSummary(controller: AppController, platform: SpeechPlatform,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
+            val modelOptions = platform.availableLlmModelPaths()
+            if (modelOptions.size > 1) {
+                Spacer(Modifier.height(8.dp))
+                FieldLabel("On-device model")
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    modelOptions.forEach { option ->
+                        val shortName = File(option).nameWithoutExtension
+                        ChoiceChip(
+                            text = if (shortName.length > 26) shortName.take(23) + "…" else shortName,
+                            selected = localPath == option,
+                            onClick = { controller.selectLocalLlmModel(option) },
+                            enabled = !state.thinking && !state.llmLoading,
+                        )
+                    }
+                }
+            }
             state.llmError?.let { error ->
                 Spacer(Modifier.height(5.dp))
                 Text(error, style = MaterialTheme.typography.bodySmall, color = AppColors.Error)
@@ -865,7 +885,7 @@ private fun OptionsCard(controller: AppController, state: UiState) {
 }
 
 @Composable
-private fun InputCard(controller: AppController, state: UiState) {
+private fun InputCard(controller: AppController, platform: SpeechPlatform, state: UiState) {
     val canRecord = state.modelLoaded && !state.loadingModel && !state.busy
     val canPick = state.modelLoaded && !state.interactionLocked
     PanelCard {
@@ -927,6 +947,46 @@ private fun InputCard(controller: AppController, state: UiState) {
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
+        if (platform.supportsWakeWord) {
+            Spacer(Modifier.height(10.dp))
+            HorizontalDivider(color = AppColors.Border)
+            Spacer(Modifier.height(10.dp))
+            ToggleRow(
+                title = "Wake word · ${UiState.WAKE_WORD_PHRASE}",
+                description = "Hands-free on-device listening with local STT. Say “${UiState.WAKE_WORD_PHRASE}”, " +
+                    "then your command — or everything in one phrase. Allows ~1.2–1.8 s pauses; hands-free " +
+                    "requests up to 30 s. Audio stays local and is only transcribed while listening; nothing is stored.",
+                checked = state.wakeWordEnabled,
+                onCheckedChange = controller::setWakeWordEnabled,
+                enabled = !state.loadingModel && !state.recording && (state.modelLoaded || state.wakeWordEnabled),
+            )
+            Spacer(Modifier.height(6.dp))
+            val listening = state.wakeWordEnabled && state.wakeWordListening
+            val awaiting = state.wakeWordEnabled && state.wakeWordAwaitingCommand
+            val dotColor = when {
+                state.wakeWordError != null -> AppColors.Error
+                awaiting -> AppColors.Warm
+                listening -> AppColors.Success
+                else -> AppColors.TextMuted
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Box(Modifier.size(8.dp).clip(CircleShape).background(dotColor))
+                Text(
+                    text = state.wakeWordError ?: if (!state.wakeWordEnabled) {
+                        "Off — enable to listen for “${UiState.WAKE_WORD_PHRASE}”"
+                    } else {
+                        state.wakeWordStatus
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = when {
+                        state.wakeWordError != null -> AppColors.Error
+                        listening || awaiting -> AppColors.TextPrimary
+                        else -> AppColors.TextMuted
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
     }
 }
 
@@ -1158,7 +1218,7 @@ private fun TranscriptCard(controller: AppController, state: UiState, modifier: 
             val profile = state.activeProfile
             val llmLabel = when {
                 !state.agentEnabled -> "LLM off"
-                profile.kind == ModelKind.LLAMACPP -> "On-device · ${profile.model.ifBlank { "Qwen3.5-2B" }}"
+                profile.kind == ModelKind.LLAMACPP -> "On-device · ${controller.activeModelDisplayName()}"
                 else -> "${profile.label} · ${profile.model.trim().ifBlank { "not configured" }}"
             }
             Text(

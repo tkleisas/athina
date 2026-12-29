@@ -4,6 +4,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import com.tkleisas.athina.speech.core.DeviceLocation
 import com.tkleisas.athina.speech.core.PcmAudio
+import com.tkleisas.athina.speech.core.StreamingSpeechSegmenter
+import com.tkleisas.athina.speech.core.StreamingVadConfig
 import com.tkleisas.athina.speech.core.WavCodec
 import com.tkleisas.athina.speech.core.pcm16ToFloats
 import com.tkleisas.athina.speech.tts.TtsFiles
@@ -42,6 +44,7 @@ private class DesktopSpeechPlatform : SpeechPlatform {
     override val preferInt8Tts: Boolean = false
     private var recorder: DesktopRecorder? = null
     private var playbackTask: DesktopPlaybackTask? = null
+    private var wakeCapture: DesktopWakeCapture? = null
 
     private fun repoRoot(): File? {
         val explicit = System.getProperty("localspeech.repo.root") ?: System.getProperty("athina.repo.root")
@@ -134,11 +137,23 @@ private class DesktopSpeechPlatform : SpeechPlatform {
             ?: File(repoRoot() ?: File("."), "models/llm/Qwen3.5-2B-Q4_K_M.gguf").path
 
     override fun suggestedLlmModelPath(): String? {
-        val files = llmCandidateFiles().filter { it.isFile }
-        val preferred = files.filter { it.name.contains("qwen", ignoreCase = true) }.maxByOrNull { it.length() }
-            ?: files.maxByOrNull { it.length() }
+        // Explicit override wins (env or -Dathina.llm.model).
+        System.getProperty("athina.llm.model")?.takeIf { it.isNotBlank() }?.let { File(it) }?.takeIf { it.isFile }?.let { return it.absolutePath }
+        System.getenv("ATHINA_LLM_MODEL")?.takeIf { it.isNotBlank() }?.let { File(it) }?.takeIf { it.isFile }?.let { return it.absolutePath }
+        val files = llmCandidateFiles().filter { it.isFile }.distinctBy { it.absolutePath }
+        val preference = listOf("krikri", "gemma-4-e2b", "gemma-4", "gemma", "qwen")
+        val preferred = preference.firstNotNullOfOrNull { key ->
+            files.filter { it.name.contains(key, ignoreCase = true) }.maxByOrNull { it.length() }
+        } ?: files.maxByOrNull { it.length() }
         return preferred?.absolutePath
     }
+
+    override fun availableLlmModelPaths(): List<String> =
+        llmCandidateFiles()
+            .filter { it.isFile && it.name.endsWith(".gguf", ignoreCase = true) && it.length() > 50L * 1024 * 1024 }
+            .distinctBy { it.absolutePath }
+            .sortedBy { it.name.lowercase() }
+            .map { it.absolutePath }
 
     // ── Audio input ──
 
@@ -200,6 +215,28 @@ private class DesktopSpeechPlatform : SpeechPlatform {
     override fun cancelRecording() {
         recorder?.cancel()
         recorder = null
+    }
+
+    // ── Continuous wake-word capture ──
+
+    override val supportsWakeWord: Boolean = true
+
+    override fun startWakeCapture(
+        onSegment: (PcmAudio) -> Unit,
+        onError: (String) -> Unit,
+        maxSegmentMs: Int,
+        silenceMs: Int,
+        padMs: Int,
+    ) {
+        wakeCapture?.stop()
+        val capture = DesktopWakeCapture(onSegment, onError, maxSegmentMs, silenceMs, padMs)
+        wakeCapture = capture
+        capture.start()
+    }
+
+    override fun stopWakeCapture() {
+        wakeCapture?.stop()
+        wakeCapture = null
     }
 
     // ── Playback ──
@@ -278,6 +315,86 @@ private class DesktopSpeechPlatform : SpeechPlatform {
         "Set ATHINA_LOCATION=\"lat,lon,Place\" (or -Dathina.location=...) to provide desktop location context."
 
     override suspend fun currentLocation(): DeviceLocation? = parseLocationSpec(configuredLocationRaw())
+}
+
+private class DesktopWakeCapture(
+    private val onSegment: (PcmAudio) -> Unit,
+    private val onError: (String) -> Unit,
+    private val maxSegmentMs: Int,
+    private val silenceMs: Int,
+    private val padMs: Int,
+) {
+    @Volatile
+    private var running = true
+    @Volatile
+    private var cancelled = false
+    @Volatile
+    private var line: TargetDataLine? = null
+    private var thread: Thread? = null
+
+    fun start() {
+        thread = Thread({
+            try {
+                val format = listOf(16_000f, 48_000f, 44_100f).firstNotNullOfOrNull { rate ->
+                    val candidate = AudioFormat(rate, 16, 1, true, false)
+                    val info = DataLine.Info(TargetDataLine::class.java, candidate)
+                    if (AudioSystem.isLineSupported(info)) candidate else null
+                } ?: error("No microphone capture line found (16 kHz / 48 kHz mono). Connect a microphone and try again.")
+                val sampleRate = format.sampleRate.toInt()
+                val info = DataLine.Info(TargetDataLine::class.java, format)
+                val captureLine = AudioSystem.getLine(info) as TargetDataLine
+                line = captureLine
+                captureLine.open(format, maxOf(sampleRate / 5, 3_200))
+                captureLine.start()
+                val segmenter = StreamingSpeechSegmenter(
+                    StreamingVadConfig(
+                        sampleRateHz = sampleRate,
+                        speechThresholdRms = 0.008f,
+                        adaptiveThreshold = true,
+                        minSpeechMs = 200,
+                        minSilenceMs = silenceMs,
+                        maxSegmentMs = maxSegmentMs,
+                        padMs = padMs,
+                    ),
+                )
+                val frameBytes = (sampleRate * 20 / 1000) * 2
+                val buffer = ByteArray(frameBytes)
+                while (running) {
+                    val n = captureLine.read(buffer, 0, buffer.size)
+                    if (n < 0) break
+                    if (n == 0) continue
+                    val floats = pcm16ToFloats(buffer, n)
+                    val segments = segmenter.feed(floats)
+                    if (!running || cancelled) break
+                    for (segment in segments) {
+                        val at16k = if (segment.sampleRateHz == 16_000) segment else segment.resample(16_000)
+                        if (running && !cancelled) onSegment(at16k)
+                    }
+                }
+                runCatching { captureLine.stop() }
+                runCatching { captureLine.close() }
+            } catch (t: Throwable) {
+                runCatching { line?.stop() }
+                runCatching { line?.close() }
+                if (!cancelled) onError(t.message ?: "Microphone wake listener failed.")
+            }
+        }, "AthinaWakeCapture").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    fun stop() {
+        cancelled = true
+        running = false
+        runCatching { line?.stop() }
+        runCatching { line?.close() }
+        val t = thread
+        if (t != null && t !== Thread.currentThread()) {
+            runCatching { t.join(700) }
+        }
+        thread = null
+    }
 }
 
 private class DesktopPlaybackTask {

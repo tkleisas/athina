@@ -15,6 +15,7 @@ import kotlinx.serialization.json.put
 import java.io.File
 import java.util.Locale
 import java.util.UUID
+import kotlin.math.roundToInt
 
 data class MemoryItem(val id: String, val text: String, val createdAtEpochMs: Long)
 
@@ -100,27 +101,36 @@ class MemoryStore(private val file: File) {
 object BuiltinTools {
     fun create(
         memory: MemoryStore,
+        webService: WebService? = HttpWebService(),
+        weatherService: WeatherService? = OpenMeteoWeatherService(),
         locationProvider: (suspend () -> DeviceLocation?)? = null,
-    ): List<AgentTool> = listOf(UtilityTool(memory, locationProvider))
+    ): List<AgentTool> = listOf(UtilityTool(memory, locationProvider, webService, weatherService))
 
     class UtilityTool(
         private val memory: MemoryStore,
         private val locationProvider: (suspend () -> DeviceLocation?)? = null,
+        private val webService: WebService? = HttpWebService(),
+        private val weatherService: WeatherService? = OpenMeteoWeatherService(),
     ) : AgentTool {
         override val name = "utility"
         override val description =
-            "Actions: get_datetime (current local date and time), get_location (approximate device location), " +
-                "remember (save a fact in long-term memory), recall (search long-term memory), forget (delete matching memories). " +
-                "'text' is the fact or query for memory actions."
+            "Actions: get_datetime (current local date/time), get_location (approximate device location), " +
+                "get_weather (current conditions and today/tomorrow forecast; 'text' is an optional city, empty uses device location), " +
+                "remember (save a fact), recall (search memories), forget (delete memories), " +
+                "web_search (search the web; 'text' is the query), web_fetch (open a web page and return its readable text; 'text' is the full URL, e.g. https://example.com). " +
+                "'text' is the fact, query, city or full URL."
         override val parametersJson =
-            """{"type":"object","properties":{"action":{"type":"string","enum":["get_datetime","get_location","remember","recall","forget"]},"text":{"type":"string"}},"required":["action"]}"""
+            """{"type":"object","properties":{"action":{"type":"string","enum":["get_datetime","get_location","get_weather","remember","recall","forget","web_search","web_fetch"]},"text":{"type":"string"}},"required":["action"]}"""
 
         override fun title(arguments: JsonObject): String = when (arguments.str("action")?.lowercase()) {
             "get_datetime" -> "Checking local date & time"
             "get_location" -> "Checking device location"
+            "get_weather" -> "Checking the weather"
             "remember" -> "Saving to memory"
             "recall" -> "Searching memory"
             "forget" -> "Updating memory"
+            "web_search" -> "Searching the web"
+            "web_fetch" -> "Reading web page"
             else -> "Running utility"
         }
 
@@ -146,6 +156,33 @@ object BuiltinTools {
                         )
                     }
                 }
+                "get_weather" -> {
+                    val service = weatherService ?: return ToolResult("Weather service is not available.", "Weather unavailable")
+                    context.progress("Checking the weather…")
+                    val location = if (text.isBlank()) locationProvider?.invoke() else null
+                    val result = try {
+                        service.weather(text.ifBlank { null }, location)
+                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        return ToolResult("Weather lookup failed: ${t.message ?: t.javaClass.simpleName}", "Weather unavailable")
+                    }
+                    val report = result.report
+                    if (report == null) {
+                        ToolResult("Weather unavailable: ${result.error ?: "no data returned"}.", "Weather unavailable")
+                    } else {
+                        val summary = buildString {
+                            append(report.place)
+                            report.nowTempC?.let { append(" · ${it.roundToInt()}°C") }
+                            report.nowCode?.let { append(" · ${OpenMeteoWeatherService.weatherCodeDescription(it)}") }
+                        }
+                        ToolResult(
+                            OpenMeteoWeatherService.formatReport(report) +
+                                "\nAnswer briefly in the user's language using these numbers; do not invent a forecast.",
+                            summary,
+                        )
+                    }
+                }
                 "remember" -> {
                     if (text.isEmpty()) return ToolResult("Error: 'text' is required to remember a fact.", "Nothing to save")
                     val item = memory.remember(text)
@@ -168,12 +205,86 @@ object BuiltinTools {
                     val msg = if (removed == 0) "No memories matched '$text'." else "Forgot $removed memor${if (removed == 1) "y" else "ies"}."
                     ToolResult(msg, msg)
                 }
-                else -> ToolResult("Error: unknown action '$action' (use get_datetime, get_location, remember, recall or forget).", "Unknown action")
+                "web_search" -> {
+                    if (text.isEmpty()) return ToolResult("Error: 'text' (search query) is required for web_search.", "Nothing to search")
+                    val service = webService ?: return ToolResult("Web search is not available.", "Web search unavailable")
+                    context.progress("Searching the web…")
+                    val response = try {
+                        service.search(text, 4)
+                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        return ToolResult("Web search failed: ${t.message ?: t.javaClass.simpleName}", "Web search failed")
+                    }
+                    if (response.results.isEmpty()) {
+                        ToolResult(
+                            "No web search results for '$text'${response.error?.let { " ($it)" } ?: ""}.",
+                            "No results",
+                        )
+                    } else {
+                        val out = buildString {
+                            append("Web search results for \"$text\" (${currentDateTimeContext()}).\n")
+                            append("Use web_fetch on a result URL if you need more detail. Summarize the key points for the user in at most 2 short spoken sentences; never read URLs aloud.\n")
+                            response.results.forEachIndexed { index, result ->
+                                append("${index + 1}. ${result.title.take(160)}\n")
+                                append("   URL: ${result.url}\n")
+                                if (result.snippet.isNotBlank()) append("   ${result.snippet.take(240)}\n")
+                            }
+                        }
+                        ToolResult(out.trimEnd(), "Found ${response.results.size} result${if (response.results.size == 1) "" else "s"}")
+                    }
+                }
+                "web_fetch" -> {
+                    if (text.isEmpty()) return ToolResult("Error: 'text' (URL) is required for web_fetch.", "Nothing to open")
+                    val service = webService ?: return ToolResult("Web browser is not available.", "Web page unavailable")
+                    println("Athina web_fetch: url='${text.take(300)}'")
+                    context.progress("Opening web page…")
+                    val page = try {
+                        service.fetch(text, WEB_FETCH_MAX_CHARS)
+                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        return ToolResult("Could not open web page: ${t.message ?: t.javaClass.simpleName}", "Page unavailable")
+                    }
+                    println("Athina web_fetch: final='${page.url}' error='${page.error}' chars=${page.text.length}")
+                    if (page.error != null && page.text.isBlank()) {
+                        ToolResult("Could not open web page '$text': ${page.error}", "Page unavailable")
+                    } else {
+                        val title = page.title?.takeIf { it.isNotBlank() } ?: page.url
+                        val out = buildString {
+                            append("Web page: $title\n")
+                            append("URL: ${page.url}\n")
+                            page.error?.let { append("Note: $it\n") }
+                            append("Summarize the relevant points for the user in at most 2 short spoken sentences.\n\n")
+                            append(page.text)
+                        }
+                        val host = runCatching { java.net.URI(page.url).host }.getOrNull() ?: page.url
+                        ToolResult(out, "Read ${title.take(60)}${if (title.length > 60) "…" else ""} · $host")
+                    }
+                }
+                else -> ToolResult(
+                    "Error: unknown action '$action' (use get_datetime, get_location, get_weather, remember, recall, forget, web_search or web_fetch).",
+                    "Unknown action",
+                )
             }
         }
 
         private fun JsonObject.str(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull
+
+        companion object {
+            const val WEB_FETCH_MAX_CHARS = 3000
+        }
     }
+}
+
+/**
+ * Compact current date/time line used in user-turn context and tool results so models can
+ * anchor searches (year/date) and prefer fresh information without changing the system prompt.
+ */
+fun currentDateTimeContext(now: java.time.ZonedDateTime = java.time.ZonedDateTime.now()): String {
+    val iso = now.format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.ENGLISH))
+    val weekday = now.dayOfWeek.getDisplayName(java.time.format.TextStyle.FULL, Locale.ENGLISH)
+    return "Current local date/time: $iso (${now.zone.id}), $weekday"
 }
 
 /**

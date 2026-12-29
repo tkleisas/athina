@@ -19,6 +19,8 @@ import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.ActivityResultLauncher
@@ -33,6 +35,8 @@ import androidx.core.location.LocationManagerCompat
 import androidx.core.os.CancellationSignal
 import com.tkleisas.athina.speech.core.DeviceLocation
 import com.tkleisas.athina.speech.core.PcmAudio
+import com.tkleisas.athina.speech.core.StreamingSpeechSegmenter
+import com.tkleisas.athina.speech.core.StreamingVadConfig
 import com.tkleisas.athina.speech.core.WavCodec
 import com.tkleisas.athina.speech.core.pcm16ToFloats
 import com.tkleisas.athina.speech.tts.TtsFiles
@@ -105,7 +109,11 @@ private class AndroidSpeechPlatform(private val context: Context) : SpeechPlatfo
     private var pendingAudio: CompletableDeferred<PickedAudio?>? = null
     private var pendingModel: CompletableDeferred<String?>? = null
     private var pendingRecord: RecordCallbacks? = null
+    private var pendingMicPermission: ((Boolean) -> Unit)? = null
     private var recorder: AndroidRecorder? = null
+    private var wakeCapture: AndroidWakeCapture? = null
+    private var wakeServiceStarted = false
+    private var wakeStopCallback: (() -> Unit)? = null
     private var playbackTask: AndroidPlaybackTask? = null
     private var pendingNotification: Pair<String, String>? = null
     private var notificationRequestInFlight = false
@@ -129,6 +137,13 @@ private class AndroidSpeechPlatform(private val context: Context) : SpeechPlatfo
         recorder?.cancel()
         recorder = null
         pendingRecord = null
+        pendingMicPermission = null
+        wakeCapture?.stop()
+        wakeCapture = null
+        if (wakeServiceStarted) {
+            runCatching { WakeWordService.stop(context) }
+            wakeServiceStarted = false
+        }
         pendingAudio?.complete(null)
         pendingAudio = null
         pendingModel?.complete(null)
@@ -240,6 +255,13 @@ private class AndroidSpeechPlatform(private val context: Context) : SpeechPlatfo
         return preferred?.absolutePath
     }
 
+    override fun availableLlmModelPaths(): List<String> =
+        llmCandidateFiles()
+            .filter { it.isFile && it.name.endsWith(".gguf", ignoreCase = true) && it.length() > 100L * 1024 * 1024 }
+            .distinctBy { it.absolutePath }
+            .sortedBy { it.name.lowercase() }
+            .map { it.absolutePath }
+
     // ── Audio input ──
 
     override suspend fun pickAudioFile(): PickedAudio? {
@@ -316,9 +338,45 @@ private class AndroidSpeechPlatform(private val context: Context) : SpeechPlatfo
     }
 
     fun onMicPermission(granted: Boolean) {
-        val callbacks = pendingRecord ?: return
+        val callbacks = pendingRecord
         pendingRecord = null
-        if (granted) beginRecording(callbacks) else callbacks.onError("Microphone permission is required to record audio.")
+        if (callbacks != null) {
+            if (granted) beginRecording(callbacks) else callbacks.onError("Microphone permission is required to record audio.")
+        }
+        val permissionCallback = pendingMicPermission
+        pendingMicPermission = null
+        permissionCallback?.invoke(granted)
+    }
+
+    override fun requestMicPermission(onResult: (Boolean) -> Unit) {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            onResult(true)
+            return
+        }
+        val launcher = permissionLauncher
+        if (launcher == null) {
+            onResult(false)
+            return
+        }
+        val delivered: (Boolean) -> Unit = { granted ->
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                onResult(granted)
+            } else {
+                Handler(Looper.getMainLooper()).post { onResult(granted) }
+                Unit
+            }
+        }
+        val launchAction = Runnable {
+            pendingMicPermission = delivered
+            if (pendingRecord == null) {
+                launcher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            launchAction.run()
+        } else {
+            Handler(Looper.getMainLooper()).post(launchAction)
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -336,6 +394,57 @@ private class AndroidSpeechPlatform(private val context: Context) : SpeechPlatfo
     override fun cancelRecording() {
         recorder?.cancel()
         recorder = null
+    }
+
+    // ── Wake word (continuous capture + microphone foreground service) ──
+
+    override val supportsWakeWord: Boolean = true
+
+    override fun startWakeCapture(
+        onSegment: (PcmAudio) -> Unit,
+        onError: (String) -> Unit,
+        maxSegmentMs: Int,
+        silenceMs: Int,
+        padMs: Int,
+    ) {
+        wakeCapture?.stop()
+        wakeCapture = null
+        val capture = AndroidWakeCapture(onSegment, onError, maxSegmentMs, silenceMs, padMs)
+        try {
+            if (!wakeServiceStarted) {
+                WakeWordServiceBridge.onStopRequested = { wakeStopCallback?.invoke() }
+                WakeWordService.start(context)
+                wakeServiceStarted = true
+            }
+            wakeCapture = capture
+            capture.start()
+        } catch (t: Throwable) {
+            capture.stop()
+            wakeCapture = null
+            if (wakeServiceStarted) {
+                runCatching { WakeWordService.stop(context) }
+                wakeServiceStarted = false
+            }
+            onError(t.message ?: "Could not start wake word capture.")
+        }
+    }
+
+    override fun stopWakeCapture() {
+        wakeCapture?.stop()
+        wakeCapture = null
+    }
+
+    override fun releaseWakeWord() {
+        stopWakeCapture()
+        if (wakeServiceStarted) {
+            runCatching { WakeWordService.stop(context) }
+            wakeServiceStarted = false
+        }
+    }
+
+    override fun setWakeWordStopCallback(callback: (() -> Unit)?) {
+        wakeStopCallback = callback
+        WakeWordServiceBridge.onStopRequested = { wakeStopCallback?.invoke() }
     }
 
     // ── Playback ──
@@ -619,6 +728,98 @@ private object AndroidPcmPlayer {
             runCatching { track.stop() }
             runCatching { track.release() }
         }
+    }
+}
+
+private class AndroidWakeCapture(
+    private val onSegment: (PcmAudio) -> Unit,
+    private val onError: (String) -> Unit,
+    private val maxSegmentMs: Int,
+    private val silenceMs: Int,
+    private val padMs: Int,
+) {
+    @Volatile
+    private var running = true
+    @Volatile
+    private var cancelled = false
+    @Volatile
+    private var record: AudioRecord? = null
+    private var thread: Thread? = null
+
+    @SuppressLint("MissingPermission")
+    fun start() {
+        thread = Thread({
+            var rec: AudioRecord? = null
+            try {
+                val minBuffer = AudioRecord.getMinBufferSize(
+                    WAKE_SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                ).coerceAtLeast(4096)
+                rec = AudioRecord(
+                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                    WAKE_SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuffer * 2,
+                )
+                record = rec
+                if (rec.state != AudioRecord.STATE_INITIALIZED) error("Microphone could not be initialized for wake word.")
+                val segmenter = StreamingSpeechSegmenter(
+                    StreamingVadConfig(
+                        sampleRateHz = WAKE_SAMPLE_RATE,
+                        speechThresholdRms = 0.008f,
+                        adaptiveThreshold = true,
+                        minSpeechMs = 200,
+                        minSilenceMs = silenceMs,
+                        maxSegmentMs = maxSegmentMs,
+                        padMs = padMs,
+                    ),
+                )
+                val shorts = ShortArray(320)
+                val floats = FloatArray(320)
+                rec.startRecording()
+                while (running) {
+                    val n = rec.read(shorts, 0, shorts.size)
+                    if (n > 0) {
+                        for (i in 0 until n) floats[i] = shorts[i] / 32768f
+                        val segments = segmenter.feed(floats, 0, n)
+                        if (!running || cancelled) break
+                        for (segment in segments) {
+                            if (running && !cancelled) onSegment(segment)
+                        }
+                    } else if (n < 0) {
+                        if (n == AudioRecord.ERROR_DEAD_OBJECT || n == AudioRecord.ERROR_INVALID_OPERATION) {
+                            error("Microphone read failed ($n).")
+                        }
+                    }
+                }
+                runCatching { rec.stop() }
+            } catch (t: Throwable) {
+                if (!cancelled) onError(t.message ?: "Microphone wake listener failed.")
+            } finally {
+                runCatching { record?.release() }
+                record = null
+            }
+        }, "AthinaWakeCapture").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    fun stop() {
+        cancelled = true
+        running = false
+        runCatching { record?.stop() }
+        val t = thread
+        if (t != null && t !== Thread.currentThread()) {
+            runCatching { t.join(700) }
+        }
+        thread = null
+    }
+
+    private companion object {
+        const val WAKE_SAMPLE_RATE = 16_000
     }
 }
 

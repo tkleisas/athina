@@ -8,6 +8,7 @@ import com.tkleisas.athina.agent.AgentRuntime
 import com.tkleisas.athina.agent.BuiltinTools
 import com.tkleisas.athina.agent.MemoryStore
 import com.tkleisas.athina.agent.ToolRegistry
+import com.tkleisas.athina.agent.currentDateTimeContext
 import com.tkleisas.athina.llm.LlmBackend
 import com.tkleisas.athina.llm.LlmCatalog
 import com.tkleisas.athina.llm.LlmMessage
@@ -79,6 +80,16 @@ class AppController(private val platform: SpeechPlatform) {
     private var progressCueJob: Job? = null
     private var turnGeneration = 0L
 
+    // Wake word (continuous listener; desktop first)
+    private var wakeCaptureActive = false
+    private var wakeSegmentBusy = false
+    private var wakeCaptureBlocked = false
+    private var wakeAwaitingCommand = false
+    private var wakeAwaitingJob: Job? = null
+    private var wakeCooldownUntilMs: Long = 0L
+    private var wakeToggleToken = 0L
+    private var wakePermissionPending = false
+
     fun initialize() {
         if (initialized) return
         initialized = true
@@ -103,6 +114,12 @@ class AppController(private val platform: SpeechPlatform) {
             contextTokens = persisted.contextTokens.coerceIn(UiState.MIN_CONTEXT_TOKENS, UiState.MAX_CONTEXT_TOKENS),
             historyWindowMessages = persisted.historyWindowMessages.coerceIn(UiState.MIN_HISTORY_MESSAGES, UiState.MAX_HISTORY_MESSAGES),
             locationContextEnabled = persisted.locationContextEnabled,
+            wakeWordEnabled = persisted.wakeWordEnabled && platform.supportsWakeWord,
+            wakeWordStatus = when {
+                !platform.supportsWakeWord -> "Available on desktop first."
+                persisted.wakeWordEnabled -> "Starting listener…"
+                else -> "Off"
+            },
             ttsVoice = persisted.ttsVoice.ifBlank { "F2" },
             ttsSpeed = persisted.ttsSpeed.coerceIn(0.75f, 1.5f),
             echoTranscript = persisted.echoTranscript,
@@ -122,6 +139,15 @@ class AppController(private val platform: SpeechPlatform) {
         // Refresh approximate location silently on launch if permission is already granted.
         if (state.locationContextEnabled && platform.supportsLocation && platform.hasLocationPermission()) {
             scope.launch { fetchLocation() }
+        }
+        if (platform.supportsWakeWord) {
+            platform.setWakeWordStopCallback { setWakeWordEnabled(false) }
+            scope.launch {
+                while (isActive) {
+                    syncWakeListener()
+                    delay(150)
+                }
+            }
         }
     }
 
@@ -175,6 +201,7 @@ class AppController(private val platform: SpeechPlatform) {
                     modelLoaded = true,
                     modelLoadedName = File(path).name,
                 )
+                syncWakeListener()
             }.onFailure { error ->
                 state = state.copy(
                     loadingModel = false,
@@ -189,6 +216,8 @@ class AppController(private val platform: SpeechPlatform) {
 
     fun unloadModel() {
         if (state.interactionLocked) return
+        interruptWakeForUserActivity()
+        runCatching { platform.releaseWakeWord() }
         val old = sttEngine
         sttEngine = null
         state = state.copy(
@@ -196,6 +225,8 @@ class AppController(private val platform: SpeechPlatform) {
             modelLoadedName = null,
             errorMessage = null,
             busyLabel = null,
+            wakeWordListening = false,
+            wakeWordStatus = if (state.wakeWordEnabled) "Paused — STT model unloaded" else "Off",
         )
         if (old != null) scope.launch { withContext(Dispatchers.Default) { runCatching { old.close() } } }
     }
@@ -229,6 +260,7 @@ class AppController(private val platform: SpeechPlatform) {
             state = state.copy(errorMessage = "Load the STT model before transcribing.")
             return
         }
+        interruptWakeForUserActivity()
         stopSpeakingInternal()
         state = state.copy(
             busy = true,
@@ -268,6 +300,7 @@ class AppController(private val platform: SpeechPlatform) {
             state = state.copy(errorMessage = "Load the STT model before recording.")
             return
         }
+        interruptWakeForUserActivity()
         stopSpeakingInternal()
         stopRequested = false
         state = state.copy(
@@ -589,8 +622,41 @@ class AppController(private val platform: SpeechPlatform) {
     }
 
     private fun profileDisplayName(profile: ModelProfile): String = when (profile.kind) {
-        ModelKind.LLAMACPP -> profile.model.ifBlank { "Qwen3.5-2B" }
+        ModelKind.LLAMACPP -> resolveLocalModelPath(profile)?.let { File(it).nameWithoutExtension }
+            ?: profile.model.ifBlank { "Qwen3.5-2B" }
         ModelKind.HTTP -> profile.model.trim().ifBlank { profile.label }
+    }
+
+    fun localModelOptions(): List<String> = platform.availableLlmModelPaths()
+
+    fun activeModelDisplayName(): String = profileDisplayName(state.activeProfile)
+
+    /** Switch the active on-device profile to another local GGUF; closes the loaded engine so it reloads next turn. */
+    fun selectLocalLlmModel(path: String) {
+        if (state.thinking || state.llmLoading) return
+        val profile = state.activeProfile
+        if (profile.kind != ModelKind.LLAMACPP) return
+        val file = File(path)
+        if (!file.isFile || !file.name.endsWith(".gguf", ignoreCase = true)) return
+        val displayName = file.nameWithoutExtension
+        val changed = state.llmModelPath != file.absolutePath || profile.localModelPath != file.absolutePath
+        if (!changed && profile.model == displayName) return
+        state = state.copy(
+            profiles = state.profiles.map {
+                if (it.id == state.activeProfileId) it.copy(localModelPath = file.absolutePath, model = displayName) else it
+            },
+            llmModelPath = file.absolutePath,
+            llmLoadedPath = null,
+            llmError = null,
+        )
+        persist()
+        val old = localLlm
+        localLlm = null
+        localLlmPath = null
+        localLlmContext = 0
+        if (old != null) {
+            scope.launch { withContext(Dispatchers.Default) { runCatching { old.close() } } }
+        }
     }
 
     private fun deviceTuning(name: String): Int? {
@@ -641,6 +707,7 @@ class AppController(private val platform: SpeechPlatform) {
     }
 
     private fun handleUserCommand(text: String, langCode: String) {
+        interruptWakeForUserActivity()
         stopSpeakingInternal()
         val echo = state.echoTranscript
         val agentOn = state.agentEnabled
@@ -735,8 +802,9 @@ class AppController(private val platform: SpeechPlatform) {
                 ModelKind.LLAMACPP -> profile.model.ifBlank { "Qwen3.5-2B" }
                 ModelKind.HTTP -> profile.model.trim()
             }
+            val userMessageWithContext = "$text\n\n[${currentDateTimeContext()}]"
             try {
-                val result = runtime.run(modelId, systemForTurn, historySnapshot, text) { event ->
+                val result = runtime.run(modelId, systemForTurn, historySnapshot, userMessageWithContext) { event ->
                     if (myTurn == turnGeneration) handleAgentEvent(event, profile)
                 }
                 notifyJob?.cancel()
@@ -969,6 +1037,7 @@ class AppController(private val platform: SpeechPlatform) {
         speechJob = null
         localLlm?.cancel()
         runCatching { platform.stopPlayback() }
+        wakeCooldownUntilMs = System.currentTimeMillis() + 450L
         state = state.copy(
             speaking = false,
             speakingLabel = null,
@@ -976,6 +1045,7 @@ class AppController(private val platform: SpeechPlatform) {
             thinking = false,
             llmLoading = false,
         )
+        syncWakeListener()
     }
 
     private suspend fun ensureTtsReady(): SupertonicSynthesizer {
@@ -996,6 +1066,9 @@ class AppController(private val platform: SpeechPlatform) {
     }
 
     private fun startSpeech(text: String, langCode: String, label: String): Job {
+        if (platform.supportsWakeWord && wakeCaptureActive) {
+            stopWakeCaptureInternal(updateStatus = true, status = wakePausedStatus())
+        }
         val gen = ++speechGeneration
         speechJob?.cancel()
         runCatching { platform.stopPlayback() }
@@ -1048,12 +1121,317 @@ class AppController(private val platform: SpeechPlatform) {
                 }
             } finally {
                 if (gen == speechGeneration) {
+                    wakeCooldownUntilMs = System.currentTimeMillis() + 450L
                     state = state.copy(speaking = false, speakingLabel = null, speakingText = null)
+                    syncWakeListener()
                 }
             }
         }
         speechJob = job
         return job
+    }
+
+    // ────────────────────────────── Wake word (desktop first) ──────────────────────────────
+
+    fun setWakeWordEnabled(enabled: Boolean) {
+        if (!platform.supportsWakeWord) return
+        val token = ++wakeToggleToken
+        if (enabled) {
+            if (!state.modelLoaded || sttEngine == null) {
+                state = state.copy(
+                    wakeWordEnabled = false,
+                    wakeWordListening = false,
+                    wakeWordStatus = "Off",
+                    wakeWordError = "Load the STT model before enabling the wake word.",
+                )
+                return
+            }
+            wakeCaptureBlocked = false
+            wakeAwaitingCommand = false
+            wakeAwaitingJob?.cancel()
+            wakeAwaitingJob = null
+            wakePermissionPending = true
+            state = state.copy(
+                wakeWordEnabled = true,
+                wakeWordAwaitingCommand = false,
+                wakeWordError = null,
+                wakeWordStatus = "Waiting for microphone permission…",
+            )
+            // Calls back immediately on desktop; Android may show the runtime microphone dialog first.
+            platform.requestMicPermission { granted ->
+                if (token != wakeToggleToken) return@requestMicPermission
+                wakePermissionPending = false
+                scope.launch {
+                    if (!granted) {
+                        state = state.copy(
+                            wakeWordEnabled = false,
+                            wakeWordListening = false,
+                            wakeWordAwaitingCommand = false,
+                            wakeWordStatus = "Off",
+                            wakeWordError = "Microphone permission is required for the wake word.",
+                        )
+                        persist()
+                        return@launch
+                    }
+                    if (token != wakeToggleToken) return@launch
+                    wakeCaptureBlocked = false
+                    wakeAwaitingCommand = false
+                    wakeAwaitingJob?.cancel()
+                    wakeAwaitingJob = null
+                    state = state.copy(
+                        wakeWordEnabled = true,
+                        wakeWordAwaitingCommand = false,
+                        wakeWordError = null,
+                        wakeWordStatus = "Starting listener…",
+                    )
+                    persist()
+                    syncWakeListener()
+                }
+            }
+        } else {
+            wakePermissionPending = false
+            wakeAwaitingJob?.cancel()
+            wakeAwaitingJob = null
+            wakeAwaitingCommand = false
+            stopWakeCaptureInternal(updateStatus = false)
+            runCatching { platform.releaseWakeWord() }
+            state = state.copy(
+                wakeWordEnabled = false,
+                wakeWordListening = false,
+                wakeWordAwaitingCommand = false,
+                wakeWordStatus = "Off",
+                wakeWordError = null,
+            )
+            persist()
+        }
+    }
+
+    private fun wakePausedStatus(): String = when {
+        wakePermissionPending -> "Waiting for microphone permission…"
+        !state.modelLoaded -> "Paused — load the STT model"
+        state.loadingModel -> "Paused while loading the STT model…"
+        state.recording -> "Paused while recording…"
+        state.speaking -> "Paused while speaking…"
+        state.thinking || state.llmLoading -> "Paused while thinking…"
+        state.busy -> "Paused while working…"
+        wakeSegmentBusy -> "Checking wake word…"
+        else -> "Paused"
+    }
+
+    private fun syncWakeListener() {
+        if (!initialized || !platform.supportsWakeWord) return
+        val want = state.wakeWordEnabled &&
+            !wakePermissionPending &&
+            !wakeCaptureBlocked &&
+            state.modelLoaded &&
+            sttEngine != null &&
+            !state.loadingModel &&
+            !state.busy &&
+            !state.recording &&
+            !state.thinking &&
+            !state.speaking &&
+            !state.llmLoading &&
+            !wakeSegmentBusy &&
+            System.currentTimeMillis() >= wakeCooldownUntilMs
+        if (want && !wakeCaptureActive) {
+            startWakeCaptureInternal()
+        } else if (!want && wakeCaptureActive) {
+            stopWakeCaptureInternal(updateStatus = true, status = wakePausedStatus())
+        } else if (!want && !wakeSegmentBusy && state.wakeWordEnabled && !wakeCaptureBlocked) {
+            val paused = wakePausedStatus()
+            if (state.wakeWordListening || state.wakeWordStatus != paused) {
+                state = state.copy(wakeWordListening = false, wakeWordStatus = paused)
+            }
+        }
+    }
+
+    private fun startWakeCaptureInternal() {
+        if (wakeCaptureActive || wakeCaptureBlocked) return
+        wakeCaptureActive = true
+        val status = if (wakeAwaitingCommand) {
+            "Listening for your command…"
+        } else {
+            "Listening for ${UiState.WAKE_WORD_PHRASE}…"
+        }
+        state = state.copy(wakeWordListening = true, wakeWordStatus = status, wakeWordError = null)
+        val maxSegmentMs = if (wakeAwaitingCommand) WAKE_COMMAND_MAX_MS else WAKE_LISTEN_MAX_MS
+        val silenceMs = if (wakeAwaitingCommand) WAKE_COMMAND_SILENCE_MS else WAKE_LISTEN_SILENCE_MS
+        val started = runCatching {
+            platform.startWakeCapture(
+                onSegment = { audio -> scope.launch { onWakeSegment(audio) } },
+                onError = { message ->
+                    scope.launch {
+                        wakeCaptureActive = false
+                        wakeCaptureBlocked = true
+                        if (state.wakeWordEnabled) {
+                            state = state.copy(
+                                wakeWordListening = false,
+                                wakeWordStatus = "Wake word paused",
+                                wakeWordError = message,
+                            )
+                        }
+                    }
+                },
+                maxSegmentMs = maxSegmentMs,
+                silenceMs = silenceMs,
+                padMs = WAKE_PAD_MS,
+            )
+        }
+        if (started.isFailure) {
+            val message = started.exceptionOrNull()?.message ?: "Could not start the wake listener."
+            wakeCaptureActive = false
+            wakeCaptureBlocked = true
+            state = state.copy(
+                wakeWordListening = false,
+                wakeWordStatus = "Wake word paused",
+                wakeWordError = message,
+            )
+        }
+    }
+
+    private fun stopWakeCaptureInternal(updateStatus: Boolean = false, status: String? = null) {
+        val wasActive = wakeCaptureActive
+        wakeCaptureActive = false
+        if (wasActive) runCatching { platform.stopWakeCapture() }
+        if (updateStatus && (state.wakeWordListening || status != null)) {
+            state = state.copy(
+                wakeWordListening = false,
+                wakeWordStatus = status ?: state.wakeWordStatus,
+            )
+        }
+    }
+
+    /** Stop listening before a user action (PTT, typed command, WAV file, TTS) so the mic is free. */
+    private fun interruptWakeForUserActivity() {
+        if (!platform.supportsWakeWord) return
+        if (wakeAwaitingCommand) {
+            wakeAwaitingCommand = false
+            wakeAwaitingJob?.cancel()
+            wakeAwaitingJob = null
+            state = state.copy(wakeWordAwaitingCommand = false)
+        }
+        if (wakeCaptureActive) {
+            stopWakeCaptureInternal(updateStatus = true, status = wakePausedStatus())
+        } else if (state.wakeWordEnabled && state.wakeWordListening) {
+            state = state.copy(wakeWordListening = false, wakeWordStatus = wakePausedStatus())
+        }
+    }
+
+    private fun onWakeSegment(audio: PcmAudio) {
+        scope.launch {
+            if (wakeSegmentBusy || !state.wakeWordEnabled || !platform.supportsWakeWord) return@launch
+            wakeSegmentBusy = true
+            stopWakeCaptureInternal(updateStatus = true, status = "Checking for “${UiState.WAKE_WORD_PHRASE}”…")
+            try {
+                processWakeSegment(audio)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                println("Athina wake: check failed: ${t.message}")
+            } finally {
+                wakeSegmentBusy = false
+                syncWakeListener()
+            }
+        }
+    }
+
+    private suspend fun processWakeSegment(audio: PcmAudio) {
+        val engine = sttEngine ?: return
+        if (!state.wakeWordEnabled) return
+        if (wakeAwaitingCommand) {
+            wakeAwaitingCommand = false
+            wakeAwaitingJob?.cancel()
+            wakeAwaitingJob = null
+            state = state.copy(wakeWordAwaitingCommand = false)
+            transcribeInternal(audio, "Wake word")
+            return
+        }
+        val mark = TimeSource.Monotonic.markNow()
+        val transcript = withContext(Dispatchers.Default) {
+            runCatching { engine.transcribe(audio, TranscribeOptions(language = "el", clean = false)) }.getOrNull()
+        }
+        val text = transcript?.text?.trim().orEmpty()
+        println(
+            "Athina wake: heard '$text' (${formatOneDecimal(audio.durationSeconds)}s audio, " +
+                "${mark.elapsedNow().inWholeMilliseconds}ms)",
+        )
+        if (text.isEmpty()) return
+        val match = WakeWordMatcher.match(text, UiState.WAKE_WORD_PHRASE) ?: return
+        if (!state.wakeWordEnabled) return
+        var usedTranscript = transcript!!
+        var remainder = match.remainder
+        if (remainder.isNotBlank() && !SpeechLanguages.isGreek(remainder)) {
+            // The wake phrase is Greek but the command may be English; re-run auto-detect for a better remainder.
+            val auto = withContext(Dispatchers.Default) {
+                runCatching { engine.transcribe(audio, TranscribeOptions(language = null, clean = false)) }.getOrNull()
+            }
+            val autoText = auto?.text?.trim().orEmpty()
+            val autoMatch = if (autoText.isNotEmpty()) WakeWordMatcher.match(autoText, UiState.WAKE_WORD_PHRASE) else null
+            if (auto != null && autoMatch != null) {
+                usedTranscript = auto
+                remainder = autoMatch.remainder
+            }
+        }
+        println("Athina wake: matched “${UiState.WAKE_WORD_PHRASE}”; remainder='${remainder}'")
+        if (remainder.isNotBlank()) {
+            wakeAwaitingCommand = false
+            state = state.copy(wakeWordAwaitingCommand = false)
+            commitWakeTranscript(remainder, usedTranscript, audio)
+        } else {
+            wakeAwaitingCommand = true
+            state = state.copy(
+                wakeWordAwaitingCommand = true,
+                wakeWordStatus = "Yes? Listening for your command…",
+            )
+            wakeAwaitingJob?.cancel()
+            wakeAwaitingJob = scope.launch {
+                delay(UiState.WAKE_FOLLOWUP_WINDOW_MS)
+                if (wakeAwaitingCommand) {
+                    wakeAwaitingCommand = false
+                    state = state.copy(wakeWordAwaitingCommand = false)
+                    if (state.wakeWordEnabled) {
+                        if (wakeCaptureActive) {
+                            state = state.copy(wakeWordStatus = "Listening for ${UiState.WAKE_WORD_PHRASE}…")
+                        } else {
+                            syncWakeListener()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun commitWakeTranscript(text: String, transcript: com.tkleisas.athina.speech.core.Transcript, audio: PcmAudio) {
+        val audioSeconds = audio.durationSeconds
+        val elapsedMs = transcript.processingMs.coerceAtLeast(1L)
+        val language = state.language
+        val style = state.style
+        val last = LastResult(
+            text = text,
+            source = "Wake word",
+            audioSeconds = audioSeconds,
+            elapsedMs = elapsedMs,
+            language = language,
+            style = style,
+        )
+        val entry = HistoryEntry(
+            id = nextHistoryId++,
+            text = text,
+            source = "Wake word",
+            audioSeconds = audioSeconds,
+            elapsedMs = elapsedMs,
+            language = language,
+            style = style,
+            timeLabel = platform.nowLabel(),
+        )
+        state = state.copy(
+            transcript = text,
+            lastResult = last,
+            history = (listOf(entry) + state.history).take(40),
+            errorMessage = null,
+            copied = false,
+        )
+        handleUserCommand(text, SpeechLanguages.detect(text))
     }
 
     // ────────────────────────────── Transcript helpers ──────────────────────────────
@@ -1114,6 +1492,12 @@ class AppController(private val platform: SpeechPlatform) {
         progressCueJob = null
         turnJob?.cancel()
         turnJob = null
+        wakeAwaitingJob?.cancel()
+        wakeAwaitingJob = null
+        wakeAwaitingCommand = false
+        wakeCaptureActive = false
+        runCatching { platform.releaseWakeWord() }
+        runCatching { platform.setWakeWordStopCallback(null) }
         speechJob?.cancel()
         speechJob = null
         ttsLoadJob?.cancel()
@@ -1134,16 +1518,38 @@ class AppController(private val platform: SpeechPlatform) {
     companion object {
         private val EMPTY_TOOLS = ToolRegistry(emptyList())
 
+        private const val WAKE_LISTEN_MAX_MS = 20_000
+        private const val WAKE_LISTEN_SILENCE_MS = 1_200
+        private const val WAKE_COMMAND_MAX_MS = 30_000
+        private const val WAKE_COMMAND_SILENCE_MS = 1_800
+        private const val WAKE_PAD_MS = 300
+
         private const val NO_TOOL_SYSTEM_PROMPT =
             "You are Athina (Αθηνά), a concise voice assistant. Reply in the user's language (English or Greek) " +
-                "in 1-3 short spoken sentences, with no markdown."
+                "in 1-3 short spoken sentences, with no markdown. If the user asks for current or web information, " +
+                "say you need to search online."
 
         private val TOOL_INTENT_WORDS = listOf(
             "time", "date", "day", "today", "tomorrow", "yesterday", "clock", "calendar",
+            "search", "google", "look up", "lookup", "browse", "website", "web page", "webpage", "online",
+            "internet", "latest", "newest", "recent", "news", "current", "price", "cost", "weather", "forecast",
+            "temperature", "rain", "snow", "wind", "humidity", "sunny", "cloudy", "storm", "football",
+            "soccer", "match", "match results", "standings", "league", "sports results",
+            "release", "released", "stock", "exchange rate", "who won", "what happened", "2026", "2027",
+            "visit", "fetch", "open the page", "read the page", "this page", "this article", "this link",
+            "http://", "https://", "www.", "example.com", "wikipedia", "άρθρο", "αρθρο", "σύνδεσμο", "συνδεσμο",
             "remember", "recall", "forget", "memory", "memorize", "remind",
             "favorite", "favourite", "my name", "about me", "know about me", "who am i", "call me",
             "what did i", "do you remember",
             "ώρα", "ωρα", "ημερομηνία", "ημερομηνια", "μέρα", "μερα", "σήμερα", "σημερα", "αύριο", "αυριο",
+            "ψάξε", "ψαξε", "αναζήτησ", "αναζητησ", "γκουγκλ", "διαδίκτυ", "διαδικτυ", "ίντερνετ", "ιντερνετ",
+            "ιστοσελίδ", "ιστοσελιδ", "σελίδα", "σελιδα", "σύνδεσμ", "συνδεσμ", "νέα", "νεα", "ειδήσεις", "ειδησεις",
+            "τελευταία", "τελευταια", "πρόσφατ", "προσφατ", "τιμή", "τιμη", "κόστος", "κοστος", "καιρός", "καιρος",
+            "πρόγνωση", "προγνωση", "κυκλοφόρησ", "κυκλοφορησ", "αποτέλεσμα", "αποτελεσμα", "σκορ", "κερδίσει", "κερδισει",
+            "συνέβη", "συνεβη", "άνοιξε", "ανοιξε", "διάβασε", "διαβασε", "επίσκεψη", "επισκεψη", "δείξε", "δειξε",
+            "θερμοκρασία", "θερμοκρασια", "βροχ", "χιόν", "χιον", "άνεμ", "ανεμ", "υγρασία", "υγρασια",
+            "ηλιοφάνεια", "ηλιοφανεια", "συννεφ", "καταιγίδ", "καταιγιδ", "ποδόσφαιρο", "ποδοσφαιρο",
+            "αγών", "αγων", "βαθμολογία", "βαθμολογια", "πρωτάθλημα", "πρωταθλημα",
             "location", "where am i", "my location", "current location", "coordinates", "gps", "address",
             "which city", "what city", "nearby", "near me", "nearest", "around me", "local time", "timezone",
             "τοποθεσία", "τοποθεσια", "πού είμαι", "που είμαι", "θέση μου", "θεση μου", "διεύθυνση", "διευθυνση",
@@ -1154,10 +1560,14 @@ class AppController(private val platform: SpeechPlatform) {
             "αγαπημέν", "αγαπημεν", "όνομά", "ονομα", "για μένα", "για μενα", "ποιος είμαι", "ποια είμαι",
         )
 
+        private val URL_INTENT = Regex(
+            """(?i)(https?://|www\.|\b[a-z0-9][a-z0-9-]*\.(?:com|org|net|gr|io|ai|edu|gov|info|dev|app|co\.uk)\b)""",
+        )
+
         /** Lightweight on-device routing: avoid paying the ~300-token tool prompt cost for plain chat. */
         internal fun likelyNeedsTools(text: String): Boolean {
             val lower = text.lowercase()
-            return TOOL_INTENT_WORDS.any { lower.contains(it) }
+            return TOOL_INTENT_WORDS.any { lower.contains(it) } || URL_INTENT.containsMatchIn(lower)
         }
 
         private fun describeError(error: Throwable): String =

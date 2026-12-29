@@ -43,6 +43,9 @@ interface SpeechPlatform {
     /** Existing on-device LLM GGUF, or null if none is present. */
     fun suggestedLlmModelPath(): String?
 
+    /** All local GGUF files that can be selected for the on-device profile. */
+    fun availableLlmModelPaths(): List<String> = listOfNotNull(suggestedLlmModelPath())
+
     /** Opens a file picker, decodes the chosen WAV and returns 16 kHz mono samples. */
     suspend fun pickAudioFile(): PickedAudio?
 
@@ -86,6 +89,35 @@ interface SpeechPlatform {
 
     /** Shown under the Location context toggle when no location is cached yet. */
     fun locationHint(): String = "Location is not available on ${displayName}."
+
+    /** Whether continuous wake-word listening is implemented on this platform. */
+    val supportsWakeWord: Boolean get() = false
+
+    /**
+     * Opens the microphone for continuous wake-word listening. Calls [onSegment] with
+     * completed speech utterances from the platform VAD and [onError] if capture fails.
+     * [silenceMs] is the pause tolerance before an utterance ends; [maxSegmentMs] caps
+     * the length of a single captured utterance. [stopWakeCapture] releases the mic.
+     */
+    fun startWakeCapture(
+        onSegment: (PcmAudio) -> Unit,
+        onError: (String) -> Unit,
+        maxSegmentMs: Int = 20_000,
+        silenceMs: Int = 1_200,
+        padMs: Int = 300,
+    ) {}
+
+    /** Pauses capture, keeping any platform wake foreground service alive for a quick resume. */
+    fun stopWakeCapture() {}
+
+    /** Releases any platform resources tied to wake word (e.g. Android foreground service). */
+    fun releaseWakeWord() { stopWakeCapture() }
+
+    /** Requests microphone permission if needed; callback is invoked once with the result. */
+    fun requestMicPermission(onResult: (Boolean) -> Unit) { onResult(true) }
+
+    /** Platform callback when the user stops wake listening from a system notification. */
+    fun setWakeWordStopCallback(callback: (() -> Unit)?) {}
 }
 
 @Composable

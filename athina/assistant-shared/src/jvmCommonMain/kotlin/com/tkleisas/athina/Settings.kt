@@ -31,6 +31,7 @@ class PersistedSettings(
     val contextTokens: Int = UiState.DEFAULT_CONTEXT_TOKENS,
     val historyWindowMessages: Int = UiState.DEFAULT_HISTORY_MESSAGES,
     val locationContextEnabled: Boolean = true,
+    val wakeWordEnabled: Boolean = false,
     val language: LanguageOption = LanguageOption.AUTO,
     val style: TranscriptStyle = TranscriptStyle.VERBATIM,
 ) {
@@ -67,7 +68,8 @@ class SettingsStore(private val file: File) {
                 ttsSpeed = (root["ttsSpeed"] as? JsonPrimitive)?.floatOrNull ?: 1.0f,
                 echoTranscript = root.bool("echoTranscript") ?: true,
                 agentEnabled = root.bool("agentEnabled") ?: true,
-                systemPrompt = root.str("systemPrompt")?.takeIf { it.isNotBlank() } ?: UiState.DEFAULT_SYSTEM_PROMPT,
+                systemPrompt = root.str("systemPrompt")?.takeIf { it.isNotBlank() && it !in UiState.LEGACY_SYSTEM_PROMPTS }
+                    ?: UiState.DEFAULT_SYSTEM_PROMPT,
                 progressVoiceMode = root.str("progressVoiceMode")
                     ?.let { name -> ProgressVoiceMode.entries.firstOrNull { it.name == name } }
                     ?: ProgressVoiceMode.BRIEF,
@@ -78,6 +80,7 @@ class SettingsStore(private val file: File) {
                 historyWindowMessages = ((root["historyWindowMessages"] as? JsonPrimitive)?.intOrNull
                     ?: UiState.DEFAULT_HISTORY_MESSAGES).coerceIn(UiState.MIN_HISTORY_MESSAGES, UiState.MAX_HISTORY_MESSAGES),
                 locationContextEnabled = root.bool("locationContextEnabled") ?: true,
+                wakeWordEnabled = root.bool("wakeWordEnabled") ?: false,
                 language = root.str("language")?.let { name -> LanguageOption.entries.firstOrNull { it.name == name } }
                     ?: LanguageOption.AUTO,
                 style = root.str("style")?.let { name -> TranscriptStyle.entries.firstOrNull { it.name == name } }
@@ -111,6 +114,7 @@ class SettingsStore(private val file: File) {
                 put("contextTokens", state.contextTokens)
                 put("historyWindowMessages", state.historyWindowMessages)
                 put("locationContextEnabled", state.locationContextEnabled)
+                put("wakeWordEnabled", state.wakeWordEnabled)
                 put("language", state.language.name)
                 put("style", state.style.name)
             }

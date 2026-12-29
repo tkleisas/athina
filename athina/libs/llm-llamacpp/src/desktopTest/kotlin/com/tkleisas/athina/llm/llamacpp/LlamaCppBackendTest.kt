@@ -17,6 +17,28 @@ class LlamaCppBackendTest {
             dir = dir?.parentFile
         }
         return null
+        kotlin.test.assertNull(LlamaCppBackend.parseTextToolCall("""{"name":"get_datetime","parameters":{}}""", setOf("web_search")))
+        kotlin.test.assertEquals(
+            """{"action":"web_search","text":"latest news"}""",
+            LlamaCppBackend.parseTextToolCall(
+                """{"name":"web_search","parameters":{"action":"web_search","text":"latest news"}}""",
+                setOf("utility"),
+            )?.argumentsJson,
+        )
+        kotlin.test.assertEquals(
+            """{"action":"remember","text":"blue"}""",
+            LlamaCppBackend.parseTextToolCall(
+                """{"name":"remember","parameters":{"action":"remember","text":"blue"}""",
+                setOf("utility"),
+            )?.argumentsJson,
+        )
+        kotlin.test.assertEquals(
+            """{"action":"get_datetime"}""",
+            LlamaCppBackend.parseTextToolCall(
+                "```json\n{\n  \"type\": \"function\",\n  \"function\": {\n    \"name\": \"utility\",\n    \"parameters\": {\"action\": \"get_datetime\"}\n  }\n}\n```",
+                setOf("utility"),
+            )?.argumentsJson,
+        )
     }
 
     @Test
@@ -57,6 +79,46 @@ class LlamaCppBackendTest {
             )
             println("llama.cpp Greek-ish reply='${answer.content}' elapsed=${answer.elapsedMs}ms")
             assertTrue(answer.content.isNotBlank())
+        }
+    }
+
+    @Test
+    fun krikriRawJsonToolCallAndToolResultLoopWhenModelPresent() = runBlocking {
+        val model = repoFile("models/llm/llama-krikri-8b-instruct-q3_k_m.gguf") ?: return@runBlocking
+        LlamaCppBackend(model.absolutePath, threads = 6, contextSize = 2048, maxTokens = 64).use { backend ->
+            val tools = listOf(
+                LlmToolSpec(
+                    "utility",
+                    "Actions: get_datetime (current local date and time)",
+                    """{"type":"object","properties":{"action":{"type":"string","enum":["get_datetime"]}},"required":["action"]}""",
+                ),
+            )
+            val first = backend.complete(
+                LlmRequest(
+                    model = "krikri",
+                    messages = listOf(
+                        LlmMessage("system", "You are Athina, a concise assistant. Always call the utility tool for time/date."),
+                        LlmMessage("user", "Τι ώρα είναι;"),
+                    ),
+                    tools = tools,
+                ),
+            )
+            println("krikri first content='${first.content}' tools=${first.toolCalls}")
+            assertTrue(first.toolCalls.isNotEmpty(), "expected a parsed utility tool call, got content: ${first.content}")
+            val call = first.toolCalls.first()
+            val second = backend.complete(
+                LlmRequest(
+                    model = "krikri",
+                    messages = listOf(
+                        LlmMessage("system", "You are Athina, a concise assistant. Reply briefly in Greek."),
+                        LlmMessage("user", "Τι ώρα είναι;"),
+                        LlmMessage("assistant", "", toolCalls = listOf(call)),
+                        LlmMessage("tool", "Current local date/time: 2026-12-30 00:55 (Europe/Athens)", toolCallId = call.id, name = "utility"),
+                    ),
+                ),
+            )
+            println("krikri second content='${second.content}'")
+            assertTrue(second.content.isNotBlank())
         }
     }
 

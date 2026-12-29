@@ -103,7 +103,7 @@ class LlamaCppBackend(
         } catch (t: Throwable) {
             throw LlmException(t.message ?: "llama.cpp inference failed", t)
         }
-        val response = parseResponse(raw)
+        val response = parseResponse(raw, request.tools.map { it.name }.toSet())
         println(
             "Athina LLM: prompt=${response.promptTokens} completion=${response.completionTokens} " +
                 "elapsed=${response.elapsedMs}ms toolCalls=${response.toolCalls.size} contentLen=${response.content.length}",
@@ -160,13 +160,13 @@ class LlamaCppBackend(
         }
     }
 
-    private fun parseResponse(raw: String): LlmResponse {
+    private fun parseResponse(raw: String, toolNames: Set<String> = emptySet()): LlmResponse {
         val root = runCatching { Json.parseToJsonElement(raw).jsonObject }.getOrElse {
             throw LlmException("llama.cpp returned invalid JSON: ${raw.take(160)}")
         }
-        val content = stripThinkingTags((root["content"] as? JsonPrimitive)?.contentOrNull.orEmpty()).trim()
+        var content = stripThinkingTags((root["content"] as? JsonPrimitive)?.contentOrNull.orEmpty()).trim()
         val reasoning = (root["reasoning"] as? JsonPrimitive)?.contentOrNull.orEmpty()
-        val toolCalls = (root["toolCalls"] as? JsonArray).orEmpty().mapNotNull { element ->
+        var toolCalls = (root["toolCalls"] as? JsonArray).orEmpty().mapNotNull { element ->
             val obj = element as? JsonObject ?: return@mapNotNull null
             val name = obj["name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
             val args = when (val rawArgs = obj["arguments"]) {
@@ -179,6 +179,13 @@ class LlamaCppBackend(
                 name = name,
                 argumentsJson = args.ifBlank { "{}" },
             )
+        }
+        if (toolCalls.isEmpty() && content.isNotBlank()) {
+            val fallback = parseTextToolCall(content, toolNames)
+            if (fallback != null) {
+                toolCalls = listOf(fallback)
+                content = ""
+            }
         }
         if (content.isBlank() && toolCalls.isEmpty()) {
             val cancelled = (root["cancelled"] as? JsonPrimitive)?.contentOrNull == "true"
@@ -198,7 +205,76 @@ class LlamaCppBackend(
     }
 
     companion object {
+        private val UTILITY_ACTIONS = setOf(
+            "get_datetime", "get_location", "get_weather", "remember", "recall", "forget", "web_search", "web_fetch",
+        )
+
         fun defaultThreads(): Int = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+
+        /**
+         * Some chat templates (e.g. Llama 3.1/Krikri) instruct the model to emit a raw JSON tool call
+         * `{"name": "utility", "parameters": {...}}` in content; llama.cpp's parser may not classify
+         * that as a tool call. Recognise that shape (and shorthand action names like `get_datetime`
+         * mapped back to the utility tool) without touching ordinary JSON answers.
+         */
+        internal fun parseTextToolCall(content: String, toolNames: Set<String>): LlmToolCall? {
+            var text = content.trim()
+            val pythonTag = "<|python_tag|>"
+            if (text.startsWith(pythonTag)) text = text.removePrefix(pythonTag).trim()
+            val fenced = Regex("""```(?:json)?\s*(\{.*\})\s*```""", RegexOption.DOT_MATCHES_ALL).find(text)
+            if (fenced != null) {
+                text = fenced.groupValues[1].trim()
+            } else {
+                if (text.startsWith("```")) {
+                    text = text.lines().drop(1).joinToString("\n").removeSuffix("```").trim()
+                }
+                if (!text.startsWith("{")) {
+                    val start = text.indexOf('{')
+                    if (start < 0) return null
+                    text = text.substring(start)
+                }
+            }
+            val parsed = parseJsonWithRepair(text) ?: return null
+            // Some models wrap the call in an OpenAI-style {"type":"function","function":{...}} object.
+            val obj = (parsed["function"] as? JsonObject) ?: parsed
+            val rawName = (obj["name"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+            if (rawName.isEmpty()) return null
+            val paramsElement = obj["parameters"] ?: obj["arguments"] ?: return null
+            val argsObj: JsonObject = when (paramsElement) {
+                is JsonObject -> paramsElement
+                is JsonPrimitive -> runCatching { Json.parseToJsonElement(paramsElement.content).jsonObject }.getOrNull() ?: return null
+                else -> return null
+            }
+            val targetName: String
+            val arguments: JsonObject
+            if (rawName in toolNames) {
+                targetName = rawName
+                arguments = argsObj
+            } else if (rawName in UTILITY_ACTIONS && "utility" in toolNames) {
+                targetName = "utility"
+                val hasAction = (argsObj["action"] as? JsonPrimitive)?.contentOrNull?.isNotBlank() == true
+                arguments = if (hasAction) {
+                    argsObj
+                } else {
+                    buildJsonObject {
+                        put("action", rawName)
+                        argsObj.forEach { (key, value) -> if (key != "action") put(key, value) }
+                    }
+                }
+            } else {
+                return null
+            }
+            return LlmToolCall("call_${targetName}_0", targetName, arguments.toString())
+        }
+
+        private fun parseJsonWithRepair(text: String): JsonObject? {
+            val candidates = listOf(text, "$text}", "$text}}", "$text}}}")
+            for (candidate in candidates) {
+                val obj = runCatching { Json.parseToJsonElement(candidate).jsonObject }.getOrNull()
+                if (obj != null) return obj
+            }
+            return null
+        }
 
         fun nativeVersion(): String {
             LlamaLibrary.ensureLoaded()

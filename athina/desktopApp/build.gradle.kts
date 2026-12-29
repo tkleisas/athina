@@ -54,6 +54,5 @@ tasks.matching { it.name == "run" && it is JavaExec }.configureEach {
     exec.systemProperty("athina.stt.model", workspaceRoot.resolve("models/cohere-nano/cohere-nano-Q8_0.gguf").absolutePath)
     exec.systemProperty("localspeech.model", workspaceRoot.resolve("models/cohere-nano/cohere-nano-Q8_0.gguf").absolutePath)
     exec.systemProperty("athina.tts.dir", workspaceRoot.resolve("models/tts/supertonic-3").absolutePath)
-    exec.systemProperty("athina.llm.model", workspaceRoot.resolve("models/llm/Qwen3.5-2B-Q4_K_M.gguf").absolutePath)
     exec.jvmArgs("-Xmx3g")
 }
