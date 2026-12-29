@@ -770,7 +770,7 @@ private fun LocalLlmSummary(controller: AppController, platform: SpeechPlatform,
             }
             Spacer(Modifier.height(5.dp))
             Text(
-                text = "Embedded llama.cpp inside Athina — local model, local STT/TTS. Web tools use the network only when called. Tools: date/time, location, memory, web search & page reader.",
+                text = "Embedded llama.cpp inside Athina — local model, local STT/TTS. Web tools use the network only when called. Tools: date/time, weather, location, memory, web search & page reader.",
                 style = MaterialTheme.typography.bodySmall,
                 color = AppColors.TextSecondary,
             )
@@ -784,21 +784,36 @@ private fun LocalLlmSummary(controller: AppController, platform: SpeechPlatform,
             )
             val modelOptions = platform.availableLlmModelPaths()
             if (modelOptions.size > 1) {
+                val ordered = modelOptions.sortedBy { path ->
+                    val n = File(path).name.lowercase()
+                    when {
+                        n.contains("krikri") -> 0
+                        n.contains("gemma-4-e4b") -> 1
+                        n.contains("gemma-4-e2b") -> 2
+                        n.contains("qwen") -> 3
+                        else -> 4
+                    }
+                }
                 Spacer(Modifier.height(8.dp))
                 FieldLabel("On-device model")
                 Spacer(Modifier.height(4.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    modelOptions.forEach { option ->
-                        val shortName = File(option).nameWithoutExtension
-                        ChoiceChip(
-                            text = if (shortName.length > 26) shortName.take(23) + "…" else shortName,
-                            selected = localPath == option,
-                            onClick = { controller.selectLocalLlmModel(option) },
-                            enabled = !state.thinking && !state.llmLoading,
-                        )
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    ordered.chunked(2).forEach { row ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            row.forEach { option ->
+                                ChoiceChip(
+                                    text = localLlmShortLabel(File(option).nameWithoutExtension),
+                                    selected = localPath == option,
+                                    onClick = { controller.selectLocalLlmModel(option) },
+                                    enabled = !state.thinking && !state.llmLoading,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            if (row.size == 1) Spacer(Modifier.weight(1f))
+                        }
                     }
                 }
             }
@@ -807,6 +822,23 @@ private fun LocalLlmSummary(controller: AppController, platform: SpeechPlatform,
                 Text(error, style = MaterialTheme.typography.bodySmall, color = AppColors.Error)
             }
         }
+    }
+}
+
+private fun localLlmShortLabel(fileName: String): String {
+    val lower = fileName.lowercase()
+    return when {
+        lower.contains("krikri") && lower.contains("q3_k_m") -> "Krikri 8B (Q3_K_M)"
+        lower.contains("krikri") && lower.contains("q4_k_m") -> "Krikri 8B (Q4_K_M)"
+        lower.contains("krikri") && lower.contains("iq3_m") -> "Krikri 8B (IQ3_M)"
+        lower.contains("krikri") -> "Krikri 8B"
+        lower.contains("gemma-4-e4b") && lower.contains("qat") -> "Gemma 4 E4B (QAT)"
+        lower.contains("gemma-4-e4b") -> "Gemma 4 E4B"
+        lower.contains("gemma-4-e2b") && lower.contains("qat") -> "Gemma 4 E2B (QAT)"
+        lower.contains("gemma-4-e2b") -> "Gemma 4 E2B"
+        lower.contains("gemma-4") -> "Gemma 4"
+        lower.contains("qwen3.5-2b") -> "Qwen3.5-2B (Q4)"
+        else -> fileName.take(28)
     }
 }
 

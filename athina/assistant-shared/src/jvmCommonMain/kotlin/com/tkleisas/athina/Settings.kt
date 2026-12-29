@@ -68,8 +68,7 @@ class SettingsStore(private val file: File) {
                 ttsSpeed = (root["ttsSpeed"] as? JsonPrimitive)?.floatOrNull ?: 1.0f,
                 echoTranscript = root.bool("echoTranscript") ?: true,
                 agentEnabled = root.bool("agentEnabled") ?: true,
-                systemPrompt = root.str("systemPrompt")?.takeIf { it.isNotBlank() && it !in UiState.LEGACY_SYSTEM_PROMPTS }
-                    ?: UiState.DEFAULT_SYSTEM_PROMPT,
+                systemPrompt = migrateSystemPrompt(root.str("systemPrompt")),
                 progressVoiceMode = root.str("progressVoiceMode")
                     ?.let { name -> ProgressVoiceMode.entries.firstOrNull { it.name == name } }
                     ?: ProgressVoiceMode.BRIEF,
@@ -158,5 +157,18 @@ class SettingsStore(private val file: File) {
 
         private fun JsonObject.str(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull
         private fun JsonObject.bool(key: String): Boolean? = (this[key] as? JsonPrimitive)?.contentOrNull?.toBooleanStrictOrNull()
+
+        private fun migrateSystemPrompt(raw: String?): String {
+            val value = raw?.trim().orEmpty()
+            if (value.isEmpty()) return UiState.DEFAULT_SYSTEM_PROMPT
+            if (value in UiState.LEGACY_SYSTEM_PROMPTS) return UiState.DEFAULT_SYSTEM_PROMPT
+            if (value.startsWith("You are Athina (Αθηνά), a concise voice assistant.") &&
+                value.contains("Use the utility tool for the current date/time") &&
+                !value.contains("Always call the utility tool")
+            ) {
+                return UiState.DEFAULT_SYSTEM_PROMPT
+            }
+            return value
+        }
     }
 }
