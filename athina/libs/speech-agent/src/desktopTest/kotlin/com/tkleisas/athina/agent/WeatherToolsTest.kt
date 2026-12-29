@@ -67,17 +67,23 @@ class WeatherToolsTest {
         assertTrue(text.contains("wind 8 km/h"), text)
         assertTrue(text.contains("Today: range 8°C – 15°C, light rain, rain chance 20%."), text)
         assertTrue(text.contains("Tomorrow: range 10°C – 17°C, overcast, rain chance 10%."), text)
+
+        val greek = OpenMeteoWeatherService.formatReport(report, now, "el")
+        assertTrue(greek.contains("Καιρός για Athens, Greece"), greek)
+        assertTrue(greek.contains("Τώρα:"), greek)
+        assertTrue(greek.contains("Σήμερα: εύρος 8°C – 15°C, ελαφριά βροχή, πιθανότητα βροχής 20%."), greek)
+        assertTrue(greek.contains("Αύριο: εύρος 10°C – 17°C, συννεφιασμένος, πιθανότητα βροχής 10%."), greek)
     }
 
     @Test
     fun utilityToolGetWeatherUsesServiceAndLocation() = runBlocking {
         val file = File.createTempFile("athina-weather-unused", ".json")
         try {
-            val received = mutableListOf<Pair<String?, DeviceLocation?>>()
+            val received = mutableListOf<Triple<String?, DeviceLocation?, String?>>()
             val report = OpenMeteoWeatherService.parseForecast(sampleForecast, "Athens, Greece")!!
             val fake = object : WeatherService {
-                override suspend fun weather(place: String?, location: DeviceLocation?): WeatherResult {
-                    received += place to location
+                override suspend fun weather(place: String?, location: DeviceLocation?, language: String?): WeatherResult {
+                    received += Triple(place, location, language)
                     return WeatherResult(report)
                 }
             }
@@ -95,17 +101,26 @@ class WeatherToolsTest {
             )
             assertTrue(city.output.contains("Weather for Athens, Greece"), city.output)
             assertTrue(city.summary.startsWith("Athens, Greece"), city.summary)
-            assertEquals("Athens" to null, received[0])
+            assertEquals(Triple("Athens", null, "en"), received[0])
 
             val current = tool.execute(
                 Json.parseToJsonElement("""{"action":"get_weather"}""") as JsonObject,
                 ToolContext { _, _ -> },
             )
             assertTrue(current.output.contains("Weather for Athens, Greece"), current.output)
-            assertEquals(null to loc, received[1])
+            assertEquals(Triple(null, loc, "en"), received[1])
+
+            val greek = tool.execute(
+                Json.parseToJsonElement("""{"action":"get_weather","text":"Αθήνα"}""") as JsonObject,
+                ToolContext(language = "el") { _, _ -> },
+            )
+            assertTrue(greek.output.contains("Καιρός για Athens, Greece"), greek.output)
+            assertTrue(greek.output.contains("Τώρα:"), greek.output)
+            assertTrue(greek.output.contains("Απάντησε σύντομα στα ελληνικά"), greek.output)
+            assertEquals(Triple("Αθήνα", null, "el"), received[2])
 
             val missingFake = object : WeatherService {
-                override suspend fun weather(place: String?, location: DeviceLocation?) =
+                override suspend fun weather(place: String?, location: DeviceLocation?, language: String?) =
                     WeatherResult(error = "No device location available; specify a city.")
             }
             val missingTool = BuiltinTools.create(MemoryStore(file), weatherService = missingFake).single()

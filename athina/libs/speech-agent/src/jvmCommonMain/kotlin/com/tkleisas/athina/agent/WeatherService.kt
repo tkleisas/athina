@@ -41,7 +41,7 @@ data class WeatherResult(
 
 /** Weather lookup used by the utility tool; injectable for tests/offline use. */
 interface WeatherService {
-    suspend fun weather(place: String?, location: DeviceLocation?): WeatherResult
+    suspend fun weather(place: String?, location: DeviceLocation?, language: String? = null): WeatherResult
 }
 
 /**
@@ -52,11 +52,12 @@ class OpenMeteoWeatherService(
     private val connectTimeoutMs: Int = 10_000,
     private val readTimeoutMs: Int = 15_000,
 ) : WeatherService {
-    override suspend fun weather(place: String?, location: DeviceLocation?): WeatherResult = withContext(Dispatchers.IO) {
+    override suspend fun weather(place: String?, location: DeviceLocation?, language: String?): WeatherResult = withContext(Dispatchers.IO) {
         try {
+            val lang = if (language == "el") "el" else "en"
             val query = place?.trim().orEmpty()
             val resolved: ResolvedPlace? = if (query.isNotEmpty()) {
-                geocode(query)
+                geocode(query, lang)
             } else if (location != null) {
                 ResolvedPlace(
                     name = location.place?.takeIf { it.isNotBlank() } ?: "Current location",
@@ -93,9 +94,9 @@ class OpenMeteoWeatherService(
 
     internal data class ResolvedPlace(val name: String, val latitude: Double, val longitude: Double)
 
-    private fun geocode(query: String): ResolvedPlace? {
+    private fun geocode(query: String, language: String): ResolvedPlace? {
         val url = "https://geocoding-api.open-meteo.com/v1/search?name=" +
-            URLEncoder.encode(query, "UTF-8") + "&count=1&language=en&format=json"
+            URLEncoder.encode(query, "UTF-8") + "&count=1&language=$language&format=json"
         val body = runCatching { httpGet(url) }.getOrNull() ?: return null
         return parseOpenMeteoGeocode(body)
     }
@@ -170,64 +171,108 @@ class OpenMeteoWeatherService(
             )
         }
 
-        fun weatherCodeDescription(code: Int?): String = when (code) {
-            null -> "unknown conditions"
-            0 -> "clear sky"
-            1 -> "mainly clear"
-            2 -> "partly cloudy"
-            3 -> "overcast"
-            45, 48 -> "fog"
-            51 -> "light drizzle"
-            53 -> "moderate drizzle"
-            55 -> "dense drizzle"
-            56, 57 -> "freezing drizzle"
-            61 -> "light rain"
-            63 -> "moderate rain"
-            65 -> "heavy rain"
-            66, 67 -> "freezing rain"
-            71 -> "light snow"
-            73 -> "moderate snow"
-            75 -> "heavy snow"
-            77 -> "snow grains"
-            80 -> "light rain showers"
-            81 -> "moderate rain showers"
-            82 -> "heavy rain showers"
-            85 -> "light snow showers"
-            86 -> "heavy snow showers"
-            95 -> "thunderstorm"
-            96, 99 -> "thunderstorm with hail"
-            else -> "weather code $code"
+        fun weatherCodeDescription(code: Int?, language: String = "en"): String {
+            if (language == "el") {
+                return when (code) {
+                    null -> "άγνωστες συνθήκες"
+                    0 -> "αίθριος"
+                    1 -> "σχεδόν αίθριος"
+                    2 -> "μερικώς συννεφιασμένος"
+                    3 -> "συννεφιασμένος"
+                    45, 48 -> "ομίχλη"
+                    51 -> "ελαφρύ ψιλόβροχο"
+                    53 -> "μέτριο ψιλόβροχο"
+                    55 -> "πυκνό ψιλόβροχο"
+                    56, 57 -> "ψιλόβροχο με παγετό"
+                    61 -> "ελαφριά βροχή"
+                    63 -> "μέτρια βροχή"
+                    65 -> "δυνατή βροχή"
+                    66, 67 -> "βροχή με παγετό"
+                    71 -> "ελαφριά χιονόπτωση"
+                    73 -> "μέτρια χιονόπτωση"
+                    75 -> "δυνατή χιονόπτωση"
+                    77 -> "χιόνι σε κόκκους"
+                    80 -> "ελαφριές μπόρες"
+                    81 -> "μέτριες μπόρες"
+                    82 -> "δυνατές μπόρες"
+                    85 -> "ελαφριές χιονομπόρες"
+                    86 -> "δυνατές χιονομπόρες"
+                    95 -> "καταιγίδα"
+                    96, 99 -> "καταιγίδα με χαλάζι"
+                    else -> "κωδικός καιρού $code"
+                }
+            }
+            return when (code) {
+                null -> "unknown conditions"
+                0 -> "clear sky"
+                1 -> "mainly clear"
+                2 -> "partly cloudy"
+                3 -> "overcast"
+                45, 48 -> "fog"
+                51 -> "light drizzle"
+                53 -> "moderate drizzle"
+                55 -> "dense drizzle"
+                56, 57 -> "freezing drizzle"
+                61 -> "light rain"
+                63 -> "moderate rain"
+                65 -> "heavy rain"
+                66, 67 -> "freezing rain"
+                71 -> "light snow"
+                73 -> "moderate snow"
+                75 -> "heavy snow"
+                77 -> "snow grains"
+                80 -> "light rain showers"
+                81 -> "moderate rain showers"
+                82 -> "heavy rain showers"
+                85 -> "light snow showers"
+                86 -> "heavy snow showers"
+                95 -> "thunderstorm"
+                96, 99 -> "thunderstorm with hail"
+                else -> "weather code $code"
+            }
         }
 
-        fun formatReport(report: WeatherReport, now: java.time.ZonedDateTime = java.time.ZonedDateTime.now()): String {
+        fun formatReport(
+            report: WeatherReport,
+            now: java.time.ZonedDateTime = java.time.ZonedDateTime.now(),
+            language: String = "en",
+        ): String {
+            val greek = language == "el"
             fun temp(value: Double?): String = value?.let { "${it.roundToInt()}°C" } ?: "?"
-            fun range(min: Double?, max: Double?): String = "${temp(min)} – ${temp(max)}"
+            fun range(min: Double?, max: Double?): String =
+                if (greek) "εύρος ${temp(min)} – ${temp(max)}" else "range ${temp(min)} – ${temp(max)}"
+            fun desc(code: Int?) = weatherCodeDescription(code, language)
             return buildString {
-                appendLine("Weather for ${report.place} (${currentDateTimeContext(now)}; °C, km/h, mm).")
+                appendLine(
+                    if (greek) "Καιρός για ${report.place} (${currentDateTimeContext(now, "el")}; °C, km/h, mm)."
+                    else "Weather for ${report.place} (${currentDateTimeContext(now, "en")}; °C, km/h, mm).",
+                )
                 val nowParts = buildList {
-                    val t = report.nowTempC?.let { "temperature ${temp(it)}" }
-                    val feels = report.feelsLikeC?.let { "feels like ${temp(it)}" }
-                    add(weatherCodeDescription(report.nowCode))
+                    val t = report.nowTempC?.let { if (greek) "θερμοκρασία ${temp(it)}" else "temperature ${temp(it)}" }
+                    val feels = report.feelsLikeC?.let { if (greek) "αίσθηση ${temp(it)}" else "feels like ${temp(it)}" }
+                    if (greek) add(desc(report.nowCode)) else add(desc(report.nowCode))
                     if (t != null) add(t)
                     if (feels != null) add(feels)
-                    report.humidityPercent?.let { add("humidity $it%") }
-                    report.windKmh?.let { add("wind ${it.roundToInt()} km/h") }
-                    report.precipitationMm?.let { add("precipitation ${"%.1f".format(Locale.US, it)} mm") }
+                    report.humidityPercent?.let { add(if (greek) "υγρασία $it%" else "humidity $it%") }
+                    report.windKmh?.let { add(if (greek) "άνεμος ${it.roundToInt()} km/h" else "wind ${it.roundToInt()} km/h") }
+                    report.precipitationMm?.let {
+                        add(if (greek) "βροχόπτωση ${"%.1f".format(Locale.US, it)} mm" else "precipitation ${"%.1f".format(Locale.US, it)} mm")
+                    }
                 }
-                appendLine("Now: ${nowParts.joinToString(", ")}.")
+                appendLine((if (greek) "Τώρα: " else "Now: ") + nowParts.joinToString(", ") + ".")
                 val today = buildList {
-                    if (report.todayMinC != null || report.todayMaxC != null) add("range ${range(report.todayMinC, report.todayMaxC)}")
-                    add(weatherCodeDescription(report.todayCode))
-                    report.todayPrecipProb?.let { add("rain chance $it%") }
+                    if (report.todayMinC != null || report.todayMaxC != null) add(range(report.todayMinC, report.todayMaxC))
+                    add(desc(report.todayCode))
+                    report.todayPrecipProb?.let { add(if (greek) "πιθανότητα βροχής $it%" else "rain chance $it%") }
                 }
-                appendLine("Today: ${today.joinToString(", ")}.")
+                appendLine((if (greek) "Σήμερα: " else "Today: ") + today.joinToString(", ") + ".")
                 if (report.tomorrowMinC != null || report.tomorrowMaxC != null || report.tomorrowCode != null) {
                     val tomorrow = buildList {
-                        if (report.tomorrowMinC != null || report.tomorrowMaxC != null) add("range ${range(report.tomorrowMinC, report.tomorrowMaxC)}")
-                        add(weatherCodeDescription(report.tomorrowCode))
-                        report.tomorrowPrecipProb?.let { add("rain chance $it%") }
+                        if (report.tomorrowMinC != null || report.tomorrowMaxC != null) add(range(report.tomorrowMinC, report.tomorrowMaxC))
+                        add(desc(report.tomorrowCode))
+                        report.tomorrowPrecipProb?.let { add(if (greek) "πιθανότητα βροχής $it%" else "rain chance $it%") }
                     }
-                    append("Tomorrow: ${tomorrow.joinToString(", ")}.")
+                    append((if (greek) "Αύριο: " else "Tomorrow: ") + tomorrow.joinToString(", ") + ".")
                 }
             }.trim()
         }

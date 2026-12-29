@@ -137,129 +137,221 @@ object BuiltinTools {
         override suspend fun execute(arguments: JsonObject, context: ToolContext): ToolResult {
             val action = arguments.str("action").orEmpty().lowercase()
             val text = arguments.str("text").orEmpty().trim()
+            val lang = if (context.language == "el") "el" else "en"
+            val greek = lang == "el"
+            fun tr(en: String, el: String): String = if (greek) el else en
             return when (action) {
                 "get_datetime" -> {
                     val now = java.time.ZonedDateTime.now()
-                    ToolResult(formatDateTime(now), "Local time ${now.format(java.time.format.DateTimeFormatter.ofPattern("HH:mm", java.util.Locale.ENGLISH))} · ${now.dayOfWeek.name.lowercase().replaceFirstChar { it.uppercase() }}")
+                    val locale = if (greek) Locale.forLanguageTag("el") else Locale.ENGLISH
+                    val weekday = now.dayOfWeek.getDisplayName(java.time.format.TextStyle.FULL, locale)
+                    val hm = now.format(java.time.format.DateTimeFormatter.ofPattern("HH:mm", Locale.ENGLISH))
+                    ToolResult(
+                        formatDateTime(now, lang),
+                        tr("Local time $hm · $weekday", "Τοπική ώρα $hm · $weekday"),
+                    )
                 }
                 "get_location" -> {
                     val loc = locationProvider?.invoke()
                     if (loc == null) {
                         ToolResult(
-                            "Device location unavailable (location permission not granted, no location fix, or not supported on this platform).",
-                            "Location unavailable",
+                            tr(
+                                "Device location unavailable (location permission not granted, no location fix, or not supported on this platform).",
+                                "Η τοποθεσία της συσκευής δεν είναι διαθέσιμη (δεν δόθηκε άδεια τοποθεσίας, δεν υπάρχει στίγμα ή δεν υποστηρίζεται σε αυτή τη συσκευή).",
+                            ),
+                            tr("Location unavailable", "Τοποθεσία μη διαθέσιμη"),
                         )
                     } else {
                         ToolResult(
-                            formatLocation(loc),
-                            loc.place?.let { "Near $it" } ?: "±${loc.accuracyMeters?.toInt() ?: "?"} m",
+                            formatLocation(loc, lang),
+                            loc.place?.let { if (greek) "Κοντά σε $it" else "Near $it" }
+                                ?: "±${loc.accuracyMeters?.toInt() ?: "?"} m",
                         )
                     }
                 }
                 "get_weather" -> {
-                    val service = weatherService ?: return ToolResult("Weather service is not available.", "Weather unavailable")
-                    context.progress("Checking the weather…")
+                    val service = weatherService ?: return ToolResult(
+                        tr("Weather service is not available.", "Η υπηρεσία καιρού δεν είναι διαθέσιμη."),
+                        tr("Weather unavailable", "Καιρός μη διαθέσιμος"),
+                    )
+                    context.progress(tr("Checking the weather…", "Έλεγχος καιρού…"))
                     val location = if (text.isBlank()) locationProvider?.invoke() else null
                     val result = try {
-                        service.weather(text.ifBlank { null }, location)
+                        service.weather(text.ifBlank { null }, location, lang)
                     } catch (ce: kotlinx.coroutines.CancellationException) {
                         throw ce
                     } catch (t: Throwable) {
-                        return ToolResult("Weather lookup failed: ${t.message ?: t.javaClass.simpleName}", "Weather unavailable")
+                        return ToolResult(
+                            tr("Weather lookup failed: ${t.message ?: t.javaClass.simpleName}", "Αποτυχία αναζήτησης καιρού: ${t.message ?: t.javaClass.simpleName}"),
+                            tr("Weather unavailable", "Καιρός μη διαθέσιμος"),
+                        )
                     }
                     val report = result.report
                     if (report == null) {
-                        ToolResult("Weather unavailable: ${result.error ?: "no data returned"}.", "Weather unavailable")
+                        ToolResult(
+                            tr(
+                                "Weather unavailable: ${result.error ?: "no data returned"}.",
+                                "Ο καιρός δεν είναι διαθέσιμος: ${result.error ?: "δεν επιστράφηκαν δεδομένα"}.",
+                            ),
+                            tr("Weather unavailable", "Καιρός μη διαθέσιμος"),
+                        )
                     } else {
                         val summary = buildString {
                             append(report.place)
                             report.nowTempC?.let { append(" · ${it.roundToInt()}°C") }
-                            report.nowCode?.let { append(" · ${OpenMeteoWeatherService.weatherCodeDescription(it)}") }
+                            report.nowCode?.let { append(" · ${OpenMeteoWeatherService.weatherCodeDescription(it, lang)}") }
+                        }
+                        val instruction = if (greek) {
+                            "Απάντησε σύντομα στα ελληνικά χρησιμοποιώντας αυτούς τους αριθμούς· μην επινοήσεις πρόγνωση και μη χρησιμοποιήσεις web_search για τον καιρό."
+                        } else {
+                            "Answer briefly in English using these numbers; do not invent a forecast or call web_search for weather."
                         }
                         ToolResult(
-                            OpenMeteoWeatherService.formatReport(report) +
-                                "\nAnswer briefly in the user's language using these numbers; do not invent a forecast.",
+                            OpenMeteoWeatherService.formatReport(report, language = lang) + "\n" + instruction,
                             summary,
                         )
                     }
                 }
                 "remember" -> {
-                    if (text.isEmpty()) return ToolResult("Error: 'text' is required to remember a fact.", "Nothing to save")
+                    if (text.isEmpty()) return ToolResult(
+                        tr("Error: 'text' is required to remember a fact.", "Σφάλμα: απαιτείται 'text' για απομνημόνευση."),
+                        tr("Nothing to save", "Τίποτα για αποθήκευση"),
+                    )
                     val item = memory.remember(text)
-                    ToolResult("Remembered (id ${item.id}): $text", "Saved to memory")
+                    ToolResult(
+                        tr("Remembered (id ${item.id}): $text", "Απομνημονεύτηκε (id ${item.id}): $text"),
+                        tr("Saved to memory", "Αποθηκεύτηκε στη μνήμη"),
+                    )
                 }
                 "recall" -> {
                     val found = memory.recall(text)
                     if (found.isEmpty()) {
                         ToolResult(
-                            if (text.isEmpty()) "Long-term memory is empty." else "No memories matched '$text'.",
-                            "No matching memories",
+                            if (text.isEmpty()) {
+                                tr("Long-term memory is empty.", "Η μακροπρόθεσμη μνήμη είναι κενή.")
+                            } else {
+                                tr("No memories matched '$text'.", "Δεν βρέθηκαν αναμνήσεις για '$text'.")
+                            },
+                            tr("No matching memories", "Δεν βρέθηκαν αναμνήσεις"),
                         )
                     } else {
                         val joined = found.joinToString("\n") { "- ${it.text}" }
-                        ToolResult("Memories:\n$joined", "Recalled ${found.size} memor${if (found.size == 1) "y" else "ies"}")
+                        ToolResult(
+                            tr("Memories:\n$joined", "Αναμνήσεις:\n$joined"),
+                            if (greek) "Ανακτήθηκεκαν ${found.size} αναμνήσεις" else "Recalled ${found.size} memor${if (found.size == 1) "y" else "ies"}",
+                        )
                     }
                 }
                 "forget" -> {
                     val removed = memory.forget(text)
-                    val msg = if (removed == 0) "No memories matched '$text'." else "Forgot $removed memor${if (removed == 1) "y" else "ies"}."
+                    val msg = if (greek) {
+                        if (removed == 0) "Δεν βρέθηκαν αναμνήσεις για '$text'." else "Διαγράφηκαν $removed αναμνήσεις."
+                    } else {
+                        if (removed == 0) "No memories matched '$text'." else "Forgot $removed memor${if (removed == 1) "y" else "ies"}."
+                    }
                     ToolResult(msg, msg)
                 }
                 "web_search" -> {
-                    if (text.isEmpty()) return ToolResult("Error: 'text' (search query) is required for web_search.", "Nothing to search")
-                    val service = webService ?: return ToolResult("Web search is not available.", "Web search unavailable")
-                    context.progress("Searching the web…")
+                    if (text.isEmpty()) return ToolResult(
+                        tr("Error: 'text' (search query) is required for web_search.", "Σφάλμα: απαιτείται 'text' (ερώτημα αναζήτησης) για web_search."),
+                        tr("Nothing to search", "Κανένα ερώτημα"),
+                    )
+                    val service = webService ?: return ToolResult(
+                        tr("Web search is not available.", "Η αναζήτηση ιστού δεν είναι διαθέσιμη."),
+                        tr("Web search unavailable", "Αναζήτηση μη διαθέσιμη"),
+                    )
+                    context.progress(tr("Searching the web…", "Αναζήτηση στον ιστό…"))
                     val response = try {
                         service.search(text, 4)
                     } catch (ce: kotlinx.coroutines.CancellationException) {
                         throw ce
                     } catch (t: Throwable) {
-                        return ToolResult("Web search failed: ${t.message ?: t.javaClass.simpleName}", "Web search failed")
+                        return ToolResult(
+                            tr("Web search failed: ${t.message ?: t.javaClass.simpleName}", "Αποτυχία αναζήτησης ιστού: ${t.message ?: t.javaClass.simpleName}"),
+                            tr("Web search failed", "Αποτυχία αναζήτησης"),
+                        )
                     }
                     if (response.results.isEmpty()) {
                         ToolResult(
-                            "No web search results for '$text'${response.error?.let { " ($it)" } ?: ""}.",
-                            "No results",
+                            if (greek) {
+                                "Δεν βρέθηκαν αποτελέσματα αναζήτησης για '$text'${response.error?.let { " ($it)" } ?: ""}."
+                            } else {
+                                "No web search results for '$text'${response.error?.let { " ($it)" } ?: ""}."
+                            },
+                            tr("No results", "Δεν βρέθηκαν αποτελέσματα"),
                         )
                     } else {
                         val out = buildString {
-                            append("Web search results for \"$text\" (${currentDateTimeContext()}).\n")
-                            append("Use web_fetch on a result URL if you need more detail. Summarize the key points for the user in at most 2 short spoken sentences; never read URLs aloud.\n")
+                            if (greek) {
+                                append("Αποτελέσματα αναζήτησης για \"$text\" (${currentDateTimeContext(language = "el")}).\n")
+                                append("Χρησιμοποίησε web_fetch σε URL αποτελέσματος αν χρειάζεσαι περισσότερες λεπτομέρειες. Σύνοψε τα βασικά σημεία στα ελληνικά σε 1-2 σύντομες προτάσεις· μην διαβάζεις URL δυνατά.\n")
+                            } else {
+                                append("Web search results for \"$text\" (${currentDateTimeContext(language = "en")}).\n")
+                                append("Use web_fetch on a result URL if you need more detail. Summarize the key points for the user in at most 2 short spoken sentences; never read URLs aloud.\n")
+                            }
                             response.results.forEachIndexed { index, result ->
                                 append("${index + 1}. ${result.title.take(160)}\n")
                                 append("   URL: ${result.url}\n")
                                 if (result.snippet.isNotBlank()) append("   ${result.snippet.take(240)}\n")
                             }
                         }
-                        ToolResult(out.trimEnd(), "Found ${response.results.size} result${if (response.results.size == 1) "" else "s"}")
+                        ToolResult(
+                            out.trimEnd(),
+                            if (greek) "Βρέθηκαν ${response.results.size} αποτελέσματα"
+                            else "Found ${response.results.size} result${if (response.results.size == 1) "" else "s"}",
+                        )
                     }
                 }
                 "web_fetch" -> {
-                    if (text.isEmpty()) return ToolResult("Error: 'text' (URL) is required for web_fetch.", "Nothing to open")
-                    val service = webService ?: return ToolResult("Web browser is not available.", "Web page unavailable")
+                    if (text.isEmpty()) return ToolResult(
+                        tr("Error: 'text' (URL) is required for web_fetch.", "Σφάλμα: απαιτείται 'text' (URL) για web_fetch."),
+                        tr("Nothing to open", "Καμία διεύθυνση"),
+                    )
+                    val service = webService ?: return ToolResult(
+                        tr("Web browser is not available.", "Το πρόγραμμα περιήγησης δεν είναι διαθέσιμο."),
+                        tr("Web page unavailable", "Σελίδα μη διαθέσιμη"),
+                    )
                     println("Athina web_fetch: url='${text.take(300)}'")
-                    context.progress("Opening web page…")
+                    context.progress(tr("Opening web page…", "Άνοιγμα ιστοσελίδας…"))
                     val page = try {
                         service.fetch(text, WEB_FETCH_MAX_CHARS)
                     } catch (ce: kotlinx.coroutines.CancellationException) {
                         throw ce
                     } catch (t: Throwable) {
-                        return ToolResult("Could not open web page: ${t.message ?: t.javaClass.simpleName}", "Page unavailable")
+                        return ToolResult(
+                            tr("Could not open web page: ${t.message ?: t.javaClass.simpleName}", "Δεν ήταν δυνατό το άνοιγμα της σελίδας: ${t.message ?: t.javaClass.simpleName}"),
+                            tr("Page unavailable", "Σελίδα μη διαθέσιμη"),
+                        )
                     }
                     println("Athina web_fetch: final='${page.url}' error='${page.error}' chars=${page.text.length}")
                     if (page.error != null && page.text.isBlank()) {
-                        ToolResult("Could not open web page '$text': ${page.error}", "Page unavailable")
+                        ToolResult(
+                            if (greek) "Δεν ήταν δυνατό το άνοιγμα της σελίδας '$text': ${page.error}"
+                            else "Could not open web page '$text': ${page.error}",
+                            tr("Page unavailable", "Σελίδα μη διαθέσιμη"),
+                        )
                     } else {
                         val title = page.title?.takeIf { it.isNotBlank() } ?: page.url
                         val out = buildString {
-                            append("Web page: $title\n")
-                            append("URL: ${page.url}\n")
-                            page.error?.let { append("Note: $it\n") }
-                            append("Summarize the relevant points for the user in at most 2 short spoken sentences.\n\n")
+                            if (greek) {
+                                append("Ιστοσελίδα: $title\n")
+                                append("URL: ${page.url}\n")
+                                page.error?.let { append("Σημείωση: $it\n") }
+                                append("Σύνοψε τα σχετικά σημεία στα ελληνικά σε 1-2 σύντομες προτάσεις.\n\n")
+                            } else {
+                                append("Web page: $title\n")
+                                append("URL: ${page.url}\n")
+                                page.error?.let { append("Note: $it\n") }
+                                append("Summarize the relevant points for the user in at most 2 short spoken sentences.\n\n")
+                            }
                             append(page.text)
                         }
                         val host = runCatching { java.net.URI(page.url).host }.getOrNull() ?: page.url
-                        ToolResult(out, "Read ${title.take(60)}${if (title.length > 60) "…" else ""} · $host")
+                        ToolResult(
+                            out,
+                            if (greek) "Ανάγνωση ${title.take(60)}${if (title.length > 60) "…" else ""} · $host"
+                            else "Read ${title.take(60)}${if (title.length > 60) "…" else ""} · $host",
+                        )
                     }
                 }
                 else -> ToolResult(
@@ -281,26 +373,40 @@ object BuiltinTools {
  * Compact current date/time line used in user-turn context and tool results so models can
  * anchor searches (year/date) and prefer fresh information without changing the system prompt.
  */
-fun currentDateTimeContext(now: java.time.ZonedDateTime = java.time.ZonedDateTime.now()): String {
+fun currentDateTimeContext(
+    now: java.time.ZonedDateTime = java.time.ZonedDateTime.now(),
+    language: String = "en",
+): String {
+    val greek = language == "el"
     val iso = now.format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.ENGLISH))
-    val weekday = now.dayOfWeek.getDisplayName(java.time.format.TextStyle.FULL, Locale.ENGLISH)
-    return "Current local date/time: $iso (${now.zone.id}), $weekday"
+    val locale = if (greek) Locale.forLanguageTag("el") else Locale.ENGLISH
+    val weekday = now.dayOfWeek.getDisplayName(java.time.format.TextStyle.FULL, locale)
+    return if (greek) "Τρέχουσα τοπική ημερομηνία/ώρα: $iso (${now.zone.id}), $weekday"
+    else "Current local date/time: $iso (${now.zone.id}), $weekday"
 }
 
 /**
- * Formats date/time for the model with an explicit ISO date and English weekday so small
- * multilingual models do not misread a localized weekday name (e.g. Greek "Παρασκευή").
+ * Formats date/time for the model with an explicit ISO date and English/Greek weekday so small
+ * multilingual models do not misread localized weekday names.
  */
-internal fun formatDateTime(now: java.time.ZonedDateTime): String {
-    val iso = now.format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss", java.util.Locale.ENGLISH))
-    val weekday = now.dayOfWeek.getDisplayName(java.time.format.TextStyle.FULL, java.util.Locale.ENGLISH)
+internal fun formatDateTime(now: java.time.ZonedDateTime, language: String = "en"): String {
+    val greek = language == "el"
+    val iso = now.format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss", Locale.ENGLISH))
+    val locale = if (greek) Locale.forLanguageTag("el") else Locale.ENGLISH
+    val weekday = now.dayOfWeek.getDisplayName(java.time.format.TextStyle.FULL, locale)
     val weekdayNumber = now.dayOfWeek.value // Monday=1 .. Sunday=7
-    return "Current local date/time: $iso (${now.zone.id})\n" +
-        "Weekday: $weekday (ISO weekday $weekdayNumber, Monday=1; date ${now.toLocalDate()})."
+    return if (greek) {
+        "Τρέχουσα τοπική ημερομηνία/ώρα: $iso (${now.zone.id})\n" +
+            "Ημέρα: $weekday (ISO ημέρα $weekdayNumber, Δευτέρα=1; ημερομηνία ${now.toLocalDate()})."
+    } else {
+        "Current local date/time: $iso (${now.zone.id})\n" +
+            "Weekday: $weekday (ISO weekday $weekdayNumber, Monday=1; date ${now.toLocalDate()})."
+    }
 }
 
-internal fun formatLocation(location: DeviceLocation): String = buildString {
-    append("Device location: ")
+internal fun formatLocation(location: DeviceLocation, language: String = "en"): String = buildString {
+    val greek = language == "el"
+    append(if (greek) "Τοποθεσία συσκευής: " else "Device location: ")
     append(String.format(Locale.US, "%.5f, %.5f", location.latitude, location.longitude))
     val details = buildList {
         location.accuracyMeters?.let { add("±${it.toInt()} m") }
@@ -308,7 +414,7 @@ internal fun formatLocation(location: DeviceLocation): String = buildString {
     }
     if (details.isNotEmpty()) append(" (${details.joinToString(", ")})")
     location.place?.takeIf { it.isNotBlank() }?.let { place ->
-        append("\nApproximate place: ")
+        append(if (greek) "\nΠεριοχή (κατά προσέγγιση): " else "\nApproximate place: ")
         append(place)
     }
 }

@@ -644,8 +644,13 @@ private fun AgentCard(controller: AppController, platform: SpeechPlatform, state
             Column(Modifier.weight(1f)) {
                 FieldLabel("On-device context window")
                 Spacer(Modifier.height(2.dp))
+                val maxContext = controller.maxContextTokensForActiveProfile()
                 Text(
-                    text = "Qwen3.5-2B supports up to 256K; Athina caps it at 32K. Larger windows use more RAM and reload the model.",
+                    text = if (maxContext < UiState.MAX_CONTEXT_TOKENS) {
+                        "Qwen3.5-2B supports up to 256K; Athina caps it at 32K. The selected 8B full-attention model is capped at ${maxContext / 1024}K to avoid running out of memory."
+                    } else {
+                        "Qwen3.5-2B supports up to 256K; Athina caps it at 32K. Larger windows use more RAM and reload the model."
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = AppColors.TextMuted,
                 )
@@ -658,7 +663,7 @@ private fun AgentCard(controller: AppController, platform: SpeechPlatform, state
                     text = "${preset / 1024}K",
                     selected = state.contextTokens == preset,
                     onClick = { controller.setContextTokens(preset) },
-                    enabled = !state.thinking && !state.llmLoading,
+                    enabled = !state.thinking && !state.llmLoading && preset <= controller.maxContextTokensForActiveProfile(),
                     modifier = Modifier.weight(1f),
                 )
             }

@@ -170,6 +170,10 @@ class WebToolsTest {
             assertTrue(fetch.output.contains("Readable page body"), fetch.output)
             assertTrue(fetch.summary.startsWith("Read Example Page"), fetch.summary)
 
+            val greekSearch = tool.execute(args("web_search", "ειδήσεις"), ToolContext(language = "el") { _, _ -> })
+            assertTrue(greekSearch.output.contains("Αποτελέσματα αναζήτησης"), greekSearch.output)
+            assertTrue(greekSearch.output.contains("στα ελληνικά"), greekSearch.output)
+
             val missingQuery = tool.execute(args("web_search"), toolContext())
             assertTrue(missingQuery.output.contains("required", ignoreCase = true), missingQuery.output)
 

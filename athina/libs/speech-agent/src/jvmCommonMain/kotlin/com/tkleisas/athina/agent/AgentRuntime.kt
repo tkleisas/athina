@@ -6,6 +6,7 @@ import com.tkleisas.athina.llm.LlmMessage
 import com.tkleisas.athina.llm.LlmRequest
 import com.tkleisas.athina.llm.LlmToolCall
 import com.tkleisas.athina.llm.LlmToolSpec
+import com.tkleisas.athina.speech.core.SpeechLanguages
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -38,9 +39,11 @@ data class AgentTurnResult(
     val elapsedMs: Long,
 )
 
-/** Context passed to tools so long-running ones can report sub-progress to the UI. */
+/** Context passed to tools so long-running ones can report sub-progress to the UI and localize results. */
 class ToolContext(
-    private val onProgress: suspend (message: String, fraction: Float?) -> Unit,
+    /** User's language for this turn: "el" or "en". */
+    val language: String? = null,
+    private val onProgress: suspend (message: String, fraction: Float?) -> Unit = { _, _ -> },
 ) {
     suspend fun progress(message: String, fraction: Float? = null) = onProgress(message, fraction)
 }
@@ -96,6 +99,7 @@ class AgentRuntime(
         onEvent: suspend (AgentEvent) -> Unit = {},
     ): AgentTurnResult {
         val started = TimeSource.Monotonic.markNow()
+        val toolLanguage = SpeechLanguages.detect(userText)
         val work = ArrayList<LlmMessage>(history.size + 4)
         work += history
         work += LlmMessage("user", content = userText)
@@ -141,7 +145,7 @@ class AgentRuntime(
                         val result = try {
                             tool.execute(
                                 arguments,
-                                ToolContext { message, fraction ->
+                                ToolContext(language = toolLanguage) { message, fraction ->
                                     onEvent(AgentEvent.ToolProgress(call.id, message, fraction))
                                 },
                             )

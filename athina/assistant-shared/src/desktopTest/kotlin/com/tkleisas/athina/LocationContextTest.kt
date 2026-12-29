@@ -68,6 +68,7 @@ class LocationContextTest {
         assertTrue(AppController.likelyNeedsTools("κοντινό φαρμακείο"))
         assertTrue(AppController.likelyNeedsTools("ψάξε στο διαδίκτυο τα τελευταία νέα"))
         assertTrue(AppController.likelyNeedsTools("Ποια είναι η τιμή του πετρελαίου σήμερα;"))
+        assertTrue(AppController.likelyNeedsTools("Τι καιρό κάνει στην Αθήνα;"))
         assertTrue(AppController.likelyNeedsTools("Open https://example.com and tell me what it says"))
         assertTrue(AppController.likelyNeedsTools("διάβασε το άρθρο στο example.org"))
         assertFalse(AppController.likelyNeedsTools("Say hi"))

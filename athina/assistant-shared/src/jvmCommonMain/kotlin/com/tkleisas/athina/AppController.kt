@@ -136,6 +136,13 @@ class AppController(private val platform: SpeechPlatform) {
         )
         if (version.isNotEmpty() && detectedSttPath != null) loadSttInternal(detectedSttPath)
         if (detectedTtsDir != null) loadTts(detectedTtsDir)
+        val initialModelPath = resolveLocalModelPath(state.activeProfile)
+        val initialContextLimit = contextLimitForModelPath(initialModelPath)
+        if (state.contextTokens > initialContextLimit) {
+            state = state.copy(contextTokens = initialContextLimit)
+            persist()
+            println("Athina LLM: context capped to $initialContextLimit tokens for ${initialModelPath?.let { File(it).name }} to avoid memory pressure")
+        }
         // Refresh approximate location silently on launch if permission is already granted.
         if (state.locationContextEnabled && platform.supportsLocation && platform.hasLocationPermission()) {
             scope.launch { fetchLocation() }
@@ -568,7 +575,8 @@ class AppController(private val platform: SpeechPlatform) {
 
     /** Changes the on-device llama.cpp context window; the GGUF is reloaded on the next on-device turn. */
     fun setContextTokens(tokens: Int) {
-        val clamped = tokens.coerceIn(UiState.MIN_CONTEXT_TOKENS, UiState.MAX_CONTEXT_TOKENS)
+        val limit = contextLimitForModelPath(resolveLocalModelPath(state.activeProfile))
+        val clamped = tokens.coerceIn(UiState.MIN_CONTEXT_TOKENS, limit)
         if (clamped == state.contextTokens) return
         if (state.thinking || state.llmLoading) return
         state = state.copy(contextTokens = clamped)
@@ -641,6 +649,8 @@ class AppController(private val platform: SpeechPlatform) {
         val displayName = file.nameWithoutExtension
         val changed = state.llmModelPath != file.absolutePath || profile.localModelPath != file.absolutePath
         if (!changed && profile.model == displayName) return
+        val clampedContext = state.contextTokens.coerceAtMost(contextLimitForModelPath(file.absolutePath))
+        val contextChanged = clampedContext != state.contextTokens
         state = state.copy(
             profiles = state.profiles.map {
                 if (it.id == state.activeProfileId) it.copy(localModelPath = file.absolutePath, model = displayName) else it
@@ -648,7 +658,11 @@ class AppController(private val platform: SpeechPlatform) {
             llmModelPath = file.absolutePath,
             llmLoadedPath = null,
             llmError = null,
+            contextTokens = clampedContext,
         )
+        if (contextChanged) {
+            println("Athina LLM: context capped to $clampedContext tokens for $displayName to avoid memory pressure")
+        }
         persist()
         val old = localLlm
         localLlm = null
@@ -658,6 +672,24 @@ class AppController(private val platform: SpeechPlatform) {
             scope.launch { withContext(Dispatchers.Default) { runCatching { old.close() } } }
         }
     }
+
+    /**
+     * Dense 8B full-attention models (e.g. Krikri/Llama 3.1) need ~128 KB/token of f16 KV cache,
+     * so 32K context alone would consume ~4 GB. Cap them at 8K by default to avoid OOM on
+     * 12 GB devices/desktops. Gemma 4's sliding-window layers and Qwen3.5's hybrid attention
+     * stay much smaller, so they keep the full configured window.
+     */
+    private fun contextLimitForModelPath(path: String?): Int {
+        if (path.isNullOrBlank()) return UiState.MAX_CONTEXT_TOKENS
+        val file = File(path)
+        val name = file.name.lowercase()
+        if (name.contains("krikri")) return 8_192
+        if (!name.contains("gemma") && !name.contains("qwen") && file.length() > 3L * 1024 * 1024 * 1024) return 8_192
+        return UiState.MAX_CONTEXT_TOKENS
+    }
+
+    fun maxContextTokensForActiveProfile(): Int =
+        contextLimitForModelPath(resolveLocalModelPath(state.activeProfile))
 
     private fun deviceTuning(name: String): Int? {
         System.getProperty("athina.$name")?.toIntOrNull()?.let { return it }
@@ -671,7 +703,10 @@ class AppController(private val platform: SpeechPlatform) {
     private suspend fun ensureLocalLlm(profile: ModelProfile): LlamaCppBackend {
         val path = resolveLocalModelPath(profile)
             ?: throw IllegalStateException("On-device model not found. Expected it in ${platform.llmLocationHint()}")
-        val contextSize = state.contextTokens.coerceIn(UiState.MIN_CONTEXT_TOKENS, UiState.MAX_CONTEXT_TOKENS)
+        val contextSize = state.contextTokens.coerceIn(
+            UiState.MIN_CONTEXT_TOKENS,
+            contextLimitForModelPath(path),
+        )
         localLlm?.takeIf { localLlmPath == path && localLlmContext == contextSize }?.let { return it }
         state = state.copy(llmLoading = true, llmError = null)
         state = state.copy(
@@ -1544,10 +1579,10 @@ class AppController(private val platform: SpeechPlatform) {
             "ώρα", "ωρα", "ημερομηνία", "ημερομηνια", "μέρα", "μερα", "σήμερα", "σημερα", "αύριο", "αυριο",
             "ψάξε", "ψαξε", "αναζήτησ", "αναζητησ", "γκουγκλ", "διαδίκτυ", "διαδικτυ", "ίντερνετ", "ιντερνετ",
             "ιστοσελίδ", "ιστοσελιδ", "σελίδα", "σελιδα", "σύνδεσμ", "συνδεσμ", "νέα", "νεα", "ειδήσεις", "ειδησεις",
-            "τελευταία", "τελευταια", "πρόσφατ", "προσφατ", "τιμή", "τιμη", "κόστος", "κοστος", "καιρός", "καιρος",
+            "τελευταία", "τελευταια", "πρόσφατ", "προσφατ", "τιμή", "τιμη", "κόστος", "κοστος", "καιρ",
             "πρόγνωση", "προγνωση", "κυκλοφόρησ", "κυκλοφορησ", "αποτέλεσμα", "αποτελεσμα", "σκορ", "κερδίσει", "κερδισει",
             "συνέβη", "συνεβη", "άνοιξε", "ανοιξε", "διάβασε", "διαβασε", "επίσκεψη", "επισκεψη", "δείξε", "δειξε",
-            "θερμοκρασία", "θερμοκρασια", "βροχ", "χιόν", "χιον", "άνεμ", "ανεμ", "υγρασία", "υγρασια",
+            "θερμοκρασ", "βροχ", "χιον", "άνεμ", "ανεμ", "υγρασία", "υγρασια",
             "ηλιοφάνεια", "ηλιοφανεια", "συννεφ", "καταιγίδ", "καταιγιδ", "ποδόσφαιρο", "ποδοσφαιρο",
             "αγών", "αγων", "βαθμολογία", "βαθμολογια", "πρωτάθλημα", "πρωταθλημα",
             "location", "where am i", "my location", "current location", "coordinates", "gps", "address",

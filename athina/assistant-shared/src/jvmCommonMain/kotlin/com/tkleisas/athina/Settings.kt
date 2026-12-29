@@ -163,8 +163,7 @@ class SettingsStore(private val file: File) {
             if (value.isEmpty()) return UiState.DEFAULT_SYSTEM_PROMPT
             if (value in UiState.LEGACY_SYSTEM_PROMPTS) return UiState.DEFAULT_SYSTEM_PROMPT
             if (value.startsWith("You are Athina (Αθηνά), a concise voice assistant.") &&
-                value.contains("Use the utility tool for the current date/time") &&
-                !value.contains("Always call the utility tool")
+                !value.contains("not for weather")
             ) {
                 return UiState.DEFAULT_SYSTEM_PROMPT
             }

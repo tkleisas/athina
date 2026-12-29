@@ -141,6 +141,38 @@ class AgentRuntimeTest {
     }
 
     @Test
+    fun toolContextCarriesUserLanguage() = runBlocking {
+        var seenLanguage: String? = null
+        val langTool = object : AgentTool {
+            override val name = "probe"
+            override val description = "Probe"
+            override val parametersJson = """{"type":"object","properties":{}}"""
+            override suspend fun execute(arguments: kotlinx.serialization.json.JsonObject, context: ToolContext): ToolResult {
+                seenLanguage = context.language
+                return ToolResult("ok")
+            }
+        }
+        val backend = FakeBackend(
+            mutableListOf(
+                LlmResponse(content = "", toolCalls = listOf(LlmToolCall("c1", "probe", "{}"))),
+                LlmResponse(content = "Εντάξει."),
+            ),
+        )
+        val runtime = AgentRuntime(backend, ToolRegistry(listOf(langTool)))
+        runtime.run("m", "sys", emptyList(), "Τι ώρα είναι;")
+        assertEquals("el", seenLanguage)
+        seenLanguage = null
+        val backend2 = FakeBackend(
+            mutableListOf(
+                LlmResponse(content = "", toolCalls = listOf(LlmToolCall("c2", "probe", "{}"))),
+                LlmResponse(content = "Okay."),
+            ),
+        )
+        AgentRuntime(backend2, ToolRegistry(listOf(langTool))).run("m", "sys", emptyList(), "What time is it?")
+        assertEquals("en", seenLanguage)
+    }
+
+    @Test
     fun dateTimeActionReportsTime() = runBlocking {
         val file = File.createTempFile("athina-mem-unused", ".json")
         try {
