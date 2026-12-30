@@ -31,11 +31,17 @@ interface SpeechPlatform {
     /** Opens a file picker and returns the local path of the chosen GGUF (copying it on Android if needed). */
     suspend fun pickSttModelFile(): String?
 
+    /** Opens a file picker for an on-device LLM GGUF; Android copies it into app storage. */
+    suspend fun pickLlmModelFile(): String? = null
+
     /** Where the app looks for the Supertonic 3 TTS folder. */
     fun ttsLocationHint(): String
 
     /** Existing Supertonic 3 TTS model directory, or null if none is present. */
     fun suggestedTtsDir(): String?
+
+    /** Opens a folder picker for a Supertonic 3 model; Android copies it into app storage. */
+    suspend fun pickTtsDirectory(): String? = null
 
     /** Where the app looks for the on-device LLM GGUF (Qwen3.5-2B). */
     fun llmLocationHint(): String

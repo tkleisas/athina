@@ -34,6 +34,8 @@ class PersistedSettings(
     val wakeWordEnabled: Boolean = false,
     val language: LanguageOption = LanguageOption.AUTO,
     val style: TranscriptStyle = TranscriptStyle.VERBATIM,
+    val sttModelPath: String? = null,
+    val ttsDir: String? = null,
 ) {
     data class ProfileOverride(
         val baseUrl: String? = null,
@@ -84,6 +86,8 @@ class SettingsStore(private val file: File) {
                     ?: LanguageOption.AUTO,
                 style = root.str("style")?.let { name -> TranscriptStyle.entries.firstOrNull { it.name == name } }
                     ?: TranscriptStyle.VERBATIM,
+                sttModelPath = root.str("sttModelPath"),
+                ttsDir = root.str("ttsDir"),
             )
         }.getOrElse { PersistedSettings() }
     }
@@ -116,6 +120,8 @@ class SettingsStore(private val file: File) {
                 put("wakeWordEnabled", state.wakeWordEnabled)
                 put("language", state.language.name)
                 put("style", state.style.name)
+                state.modelPath?.let { put("sttModelPath", it) }
+                state.ttsDir?.let { put("ttsDir", it) }
             }
             val temp = File(file.parentFile, "${file.name}.tmp")
             temp.writeText(root.toString())

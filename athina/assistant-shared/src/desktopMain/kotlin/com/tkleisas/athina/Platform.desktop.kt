@@ -116,6 +116,17 @@ private class DesktopSpeechPlatform : SpeechPlatform {
     override fun suggestedTtsDir(): String? =
         ttsCandidateDirs().firstOrNull { TtsFiles.isComplete(it) }?.absolutePath
 
+    override suspend fun pickTtsDirectory(): String? {
+        val start = ttsCandidateDirs().firstOrNull { TtsFiles.isComplete(it) }
+            ?: ttsCandidateDirs().firstOrNull { it.isDirectory }
+        val dir = chooseDirectory(title = "Choose a Supertonic 3 TTS folder", startDirectory = start)
+            ?: return null
+        if (!TtsFiles.isComplete(dir)) {
+            error("Selected folder is not a complete Supertonic 3 model (needs ONNX models, tts.json, unicode_indexer.json and voice_styles).")
+        }
+        return dir.absolutePath
+    }
+
     // ── LLM model discovery ──
 
     private fun llmCandidateFiles(): List<File> {
@@ -155,6 +166,18 @@ private class DesktopSpeechPlatform : SpeechPlatform {
             .sortedBy { it.name.lowercase() }
             .map { it.absolutePath }
 
+    override suspend fun pickLlmModelFile(): String? {
+        val start = llmCandidateFiles().firstOrNull { it.isFile }?.parentFile
+        val file = chooseFile(
+            title = "Choose an on-device LLM GGUF model",
+            description = "GGUF models (*.gguf)",
+            extensions = listOf("gguf"),
+            startDirectory = start,
+        ) ?: return null
+        if (!file.name.endsWith(".gguf", ignoreCase = true)) error("Selected file is not a .gguf model.")
+        return file.absolutePath
+    }
+
     // ── Audio input ──
 
     override suspend fun pickAudioFile(): PickedAudio? {
@@ -186,6 +209,23 @@ private class DesktopSpeechPlatform : SpeechPlatform {
                 chooser.fileSelectionMode = JFileChooser.FILES_ONLY
                 chooser.isMultiSelectionEnabled = false
                 chooser.fileFilter = FileNameExtensionFilter(description, *extensions.toTypedArray())
+                val result = chooser.showOpenDialog(null)
+                deferred.complete(if (result == JFileChooser.APPROVE_OPTION) chooser.selectedFile else null)
+            } catch (t: Throwable) {
+                deferred.completeExceptionally(t)
+            }
+        }
+        return deferred.await()
+    }
+
+    private suspend fun chooseDirectory(title: String, startDirectory: File?): File? {
+        val deferred = CompletableDeferred<File?>()
+        SwingUtilities.invokeLater {
+            try {
+                val chooser = JFileChooser(startDirectory?.takeIf { it.isDirectory } ?: File(System.getProperty("user.home")))
+                chooser.dialogTitle = title
+                chooser.fileSelectionMode = JFileChooser.DIRECTORIES_ONLY
+                chooser.isMultiSelectionEnabled = false
                 val result = chooser.showOpenDialog(null)
                 deferred.complete(if (result == JFileChooser.APPROVE_OPTION) chooser.selectedFile else null)
             } catch (t: Throwable) {

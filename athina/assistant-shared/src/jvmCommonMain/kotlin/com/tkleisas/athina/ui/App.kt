@@ -522,11 +522,19 @@ private fun VoiceCard(controller: AppController, platform: SpeechPlatform, state
             )
         }
         Spacer(Modifier.height(6.dp))
+        SecondaryActionButton(
+            text = "Import folder",
+            onClick = controller::importTtsFolder,
+            icon = AppIcon.Folder,
+            enabled = !state.interactionLocked && !state.thinking && !state.speaking && !state.ttsLoading,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(6.dp))
         Text(
             text = when {
                 state.ttsLoaded -> "ONNX Runtime on CPU · compact int8 weights on Android, fp32 on desktop · F2 is the default voice."
-                state.platformName == "Android" -> "Place the compact int8 Supertonic 3 folder in the app's files/tts/supertonic-3/ directory (see README)."
-                else -> "Expected folder: models/tts/supertonic-3 (ONNX models + voice_styles/*.json)."
+                state.platformName == "Android" -> "Import the compact int8 Supertonic 3 folder, or place it in the app's files/tts/supertonic-3/ directory (see README)."
+                else -> "Import a Supertonic 3 folder (ONNX models + voice_styles/*.json), or use models/tts/supertonic-3."
             },
             style = MaterialTheme.typography.bodySmall,
             color = AppColors.TextMuted,
@@ -787,7 +795,17 @@ private fun LocalLlmSummary(controller: AppController, platform: SpeechPlatform,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
-            val modelOptions = platform.availableLlmModelPaths()
+            Spacer(Modifier.height(8.dp))
+            SecondaryActionButton(
+                text = "Import .gguf",
+                onClick = controller::importLlmModel,
+                icon = AppIcon.Folder,
+                enabled = !state.interactionLocked && !state.thinking && !state.llmLoading,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            val modelOptions = (platform.availableLlmModelPaths() + listOfNotNull(localPath))
+                .filter { File(it).isFile }
+                .distinct()
             if (modelOptions.size > 1) {
                 val ordered = modelOptions.sortedBy { path ->
                     val n = File(path).name.lowercase()

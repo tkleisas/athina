@@ -54,6 +54,7 @@ class AppController(private val platform: SpeechPlatform) {
     private val dataDir: File = File(platform.dataDir()).apply { mkdirs() }
     private val settingsStore = SettingsStore(File(dataDir, "settings.json"))
     private val memoryStore = MemoryStore(File(dataDir, "memory.json"))
+    private val sessionStore = SessionStore(File(dataDir, "session.json"))
     private val tools = ToolRegistry(BuiltinTools.create(memoryStore) { locationForTool() })
 
     private var initialized = false
@@ -98,8 +99,10 @@ class AppController(private val platform: SpeechPlatform) {
         val profiles = SettingsStore.mergeProfiles(persisted)
         val activeId = persisted.activeProfileId.takeIf { id -> profiles.any { it.id == id } } ?: LlmCatalog.ON_DEVICE_ID
         val detectedLlmPath = platform.suggestedLlmModelPath()
-        val detectedSttPath = platform.suggestedSttModelPath()
-        val detectedTtsDir = platform.suggestedTtsDir()
+        val persistedSttPath = persisted.sttModelPath?.takeIf { File(it).isFile }
+        val persistedTtsDir = persisted.ttsDir?.takeIf { TtsFiles.isComplete(File(it)) }
+        val detectedSttPath = persistedSttPath ?: platform.suggestedSttModelPath()
+        val detectedTtsDir = persistedTtsDir ?: platform.suggestedTtsDir()
 
         val version = runCatching { CohereSpeechRecognizer.nativeVersion() }.getOrNull().orEmpty()
         state = state.copy(
@@ -134,6 +137,17 @@ class AppController(private val platform: SpeechPlatform) {
                 null
             },
         )
+        val session = sessionStore.load()
+        val restoredConversation = selectHistoryWindow(session.conversation, state.historyWindowMessages)
+        conversationHistory.clear()
+        conversationHistory.addAll(restoredConversation)
+        nextHistoryId = (session.history.maxOfOrNull { it.id } ?: 0L) + 1
+        if (session.history.isNotEmpty() || restoredConversation.isNotEmpty()) {
+            state = state.copy(
+                history = session.history.take(SessionStore.MAX_RECENT_HISTORY),
+                chatTurnCount = restoredConversation.count { it.role == "user" },
+            )
+        }
         if (version.isNotEmpty() && detectedSttPath != null) loadSttInternal(detectedSttPath)
         if (detectedTtsDir != null) loadTts(detectedTtsDir)
         val initialModelPath = resolveLocalModelPath(state.activeProfile)
@@ -160,6 +174,11 @@ class AppController(private val platform: SpeechPlatform) {
 
     private fun persist() {
         if (initialized) settingsStore.save(state)
+    }
+
+    /** Saves recent transcripts and the agent's conversation context so both survive app restarts. */
+    private fun saveSession() {
+        if (initialized) sessionStore.save(state.history, conversationHistory.toList())
     }
 
     // ────────────────────────────── Speech-to-text ──────────────────────────────
@@ -208,6 +227,7 @@ class AppController(private val platform: SpeechPlatform) {
                     modelLoaded = true,
                     modelLoadedName = File(path).name,
                 )
+                persist()
                 syncWakeListener()
             }.onFailure { error ->
                 state = state.copy(
@@ -256,6 +276,38 @@ class AppController(private val platform: SpeechPlatform) {
                 return@launch
             }
             loadSttInternal(picked)
+        }
+    }
+
+    /** Lets the user add an on-device LLM GGUF; Android copies it into app storage, desktop uses the chosen path. */
+    fun importLlmModel() {
+        if (state.interactionLocked || state.thinking || state.llmLoading) return
+        interruptWakeForUserActivity()
+        state = state.copy(busy = true, busyLabel = "Choose an on-device GGUF model…", errorMessage = null, llmError = null)
+        scope.launch {
+            val picked = runCatching { platform.pickLlmModelFile() }
+                .onFailure { error ->
+                    state = state.copy(
+                        busy = false,
+                        busyLabel = null,
+                        llmError = "Could not import model: ${describeError(error)}",
+                    )
+                }
+                .getOrNull()
+            if (picked == null) {
+                if (state.busy) state = state.copy(busy = false, busyLabel = null)
+                return@launch
+            }
+            state = state.copy(busy = false, busyLabel = null)
+            val file = File(picked)
+            if (!file.isFile || !file.name.endsWith(".gguf", ignoreCase = true)) {
+                state = state.copy(llmError = "Selected file is not an on-device .gguf model.")
+                return@launch
+            }
+            selectLocalLlmModel(file.absolutePath)
+            if (state.llmModelPath == file.absolutePath) {
+                state = state.copy(llmError = null, errorMessage = null)
+            }
         }
     }
 
@@ -457,9 +509,10 @@ class AppController(private val platform: SpeechPlatform) {
                         busyLabel = null,
                         transcript = text,
                         lastResult = last,
-                        history = (listOf(entry) + state.history).take(40),
+                        history = (listOf(entry) + state.history).take(SessionStore.MAX_RECENT_HISTORY),
                         errorMessage = null,
                     )
+                    saveSession()
                     handleUserCommand(text, SpeechLanguages.detect(text))
                 }
             }.onFailure { error ->
@@ -571,6 +624,7 @@ class AppController(private val platform: SpeechPlatform) {
             chatTurnCount = trimmed.count { it.role == "user" },
         )
         persist()
+        saveSession()
     }
 
     /** Changes the on-device llama.cpp context window; the GGUF is reloaded on the next on-device turn. */
@@ -621,6 +675,7 @@ class AppController(private val platform: SpeechPlatform) {
             chatTurnCount = 0,
             errorMessage = null,
         )
+        saveSession()
     }
 
     private fun resolveLocalModelPath(profile: ModelProfile): String? {
@@ -848,6 +903,7 @@ class AppController(private val platform: SpeechPlatform) {
                 val trimmedHistory = selectHistoryWindow(conversationHistory.toList(), historyWindow)
                 conversationHistory.clear()
                 conversationHistory.addAll(trimmedHistory)
+                saveSession()
                 val replyLang = SpeechLanguages.detect(result.finalText)
                 println(
                     "Athina agent: profile=${profile.label} model=${profileDisplayName(profile)} maxSteps=$maxToolSteps " +
@@ -1010,12 +1066,14 @@ class AppController(private val platform: SpeechPlatform) {
                 if (old != null && old !== synth) {
                     withContext(Dispatchers.Default) { runCatching { old.close() } }
                 }
+                persist()
             }.onFailure { error ->
                 state = state.copy(
                     ttsLoading = false,
                     ttsLoaded = ttsEngine != null,
                     ttsError = "Could not load TTS model: ${describeError(error)}",
                 )
+                persist()
             }
         }
     }
@@ -1028,6 +1086,41 @@ class AppController(private val platform: SpeechPlatform) {
             return
         }
         loadTts(dir)
+    }
+
+    /** Lets the user pick a Supertonic 3 folder; Android copies it into app storage, desktop remembers the path. */
+    fun importTtsFolder() {
+        if (state.interactionLocked || state.thinking || state.speaking) return
+        interruptWakeForUserActivity()
+        state = state.copy(
+            busy = true,
+            busyLabel = "Choose a Supertonic 3 folder…",
+            errorMessage = null,
+            ttsError = null,
+        )
+        scope.launch {
+            val picked = runCatching { platform.pickTtsDirectory() }
+                .onFailure { error ->
+                    state = state.copy(
+                        busy = false,
+                        busyLabel = null,
+                        ttsError = "Could not import TTS folder: ${describeError(error)}",
+                    )
+                }
+                .getOrNull()
+            if (picked == null) {
+                if (state.busy) state = state.copy(busy = false, busyLabel = null)
+                return@launch
+            }
+            state = state.copy(busy = false, busyLabel = null)
+            if (!TtsFiles.isComplete(File(picked))) {
+                state = state.copy(
+                    ttsError = "Selected folder is not a complete Supertonic 3 model (needs ONNX models, tts.json, unicode_indexer.json and voice_styles).",
+                )
+                return@launch
+            }
+            loadTts(picked)
+        }
     }
 
     fun selectVoice(voice: String) {
@@ -1463,10 +1556,11 @@ class AppController(private val platform: SpeechPlatform) {
         state = state.copy(
             transcript = text,
             lastResult = last,
-            history = (listOf(entry) + state.history).take(40),
+            history = (listOf(entry) + state.history).take(SessionStore.MAX_RECENT_HISTORY),
             errorMessage = null,
             copied = false,
         )
+        saveSession()
         handleUserCommand(text, SpeechLanguages.detect(text))
     }
 
@@ -1489,6 +1583,7 @@ class AppController(private val platform: SpeechPlatform) {
 
     fun clearHistory() {
         state = state.copy(history = emptyList())
+        saveSession()
     }
 
     fun copyTranscript() {
@@ -1538,6 +1633,7 @@ class AppController(private val platform: SpeechPlatform) {
         speechJob = null
         ttsLoadJob?.cancel()
         ttsLoadJob = null
+        saveSession()
         runCatching { platform.stopPlayback() }
         runCatching { platform.cancelRecording() }
         scope.cancel()

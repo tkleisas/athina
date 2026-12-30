@@ -21,6 +21,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.ActivityResultLauncher
@@ -67,6 +68,12 @@ actual fun rememberSpeechPlatform(): SpeechPlatform {
     val modelLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         platform.onModelPicked(uri)
     }
+    val llmLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        platform.onLlmModelPicked(uri)
+    }
+    val ttsDirLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        platform.onTtsDirPicked(uri)
+    }
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         platform.onMicPermission(granted)
     }
@@ -77,8 +84,16 @@ actual fun rememberSpeechPlatform(): SpeechPlatform {
         platform.onLocationPermission(result)
     }
 
-    DisposableEffect(platform, audioLauncher, modelLauncher, permissionLauncher, notificationLauncher, locationLauncher) {
-        platform.attachLaunchers(audioLauncher, modelLauncher, permissionLauncher, notificationLauncher, locationLauncher)
+    DisposableEffect(platform, audioLauncher, modelLauncher, llmLauncher, ttsDirLauncher, permissionLauncher, notificationLauncher, locationLauncher) {
+        platform.attachLaunchers(
+            audioLauncher,
+            modelLauncher,
+            llmLauncher,
+            ttsDirLauncher,
+            permissionLauncher,
+            notificationLauncher,
+            locationLauncher,
+        )
         onDispose { platform.detach() }
     }
     return platform
@@ -102,12 +117,16 @@ private class AndroidSpeechPlatform(private val context: Context) : SpeechPlatfo
 
     private var audioLauncher: ActivityResultLauncher<Array<String>>? = null
     private var modelLauncher: ActivityResultLauncher<Array<String>>? = null
+    private var llmLauncher: ActivityResultLauncher<Array<String>>? = null
+    private var ttsDirLauncher: ActivityResultLauncher<Uri?>? = null
     private var permissionLauncher: ActivityResultLauncher<String>? = null
     private var notificationLauncher: ActivityResultLauncher<String>? = null
     private var locationLauncher: ActivityResultLauncher<Array<String>>? = null
 
     private var pendingAudio: CompletableDeferred<PickedAudio?>? = null
     private var pendingModel: CompletableDeferred<String?>? = null
+    private var pendingLlm: CompletableDeferred<String?>? = null
+    private var pendingTtsDir: CompletableDeferred<String?>? = null
     private var pendingRecord: RecordCallbacks? = null
     private var pendingMicPermission: ((Boolean) -> Unit)? = null
     private var recorder: AndroidRecorder? = null
@@ -122,12 +141,16 @@ private class AndroidSpeechPlatform(private val context: Context) : SpeechPlatfo
     fun attachLaunchers(
         audio: ActivityResultLauncher<Array<String>>,
         model: ActivityResultLauncher<Array<String>>,
+        llm: ActivityResultLauncher<Array<String>>,
+        ttsDir: ActivityResultLauncher<Uri?>,
         permission: ActivityResultLauncher<String>,
         notifications: ActivityResultLauncher<String>,
         location: ActivityResultLauncher<Array<String>>,
     ) {
         audioLauncher = audio
         modelLauncher = model
+        llmLauncher = llm
+        ttsDirLauncher = ttsDir
         permissionLauncher = permission
         notificationLauncher = notifications
         locationLauncher = location
@@ -148,10 +171,16 @@ private class AndroidSpeechPlatform(private val context: Context) : SpeechPlatfo
         pendingAudio = null
         pendingModel?.complete(null)
         pendingModel = null
+        pendingLlm?.complete(null)
+        pendingLlm = null
+        pendingTtsDir?.complete(null)
+        pendingTtsDir = null
         pendingLocationPermission?.complete(false)
         pendingLocationPermission = null
         audioLauncher = null
         modelLauncher = null
+        llmLauncher = null
+        ttsDirLauncher = null
         permissionLauncher = null
         notificationLauncher = null
         locationLauncher = null
@@ -214,6 +243,56 @@ private class AndroidSpeechPlatform(private val context: Context) : SpeechPlatfo
         }
     }
 
+    override suspend fun pickLlmModelFile(): String? {
+        val deferred = CompletableDeferred<String?>()
+        pendingLlm?.complete(null)
+        pendingLlm = deferred
+        val launcher = llmLauncher
+        if (launcher == null) {
+            deferred.completeExceptionally(IllegalStateException("File picker is not ready yet."))
+        } else {
+            launcher.launch(arrayOf("*/*"))
+        }
+        return deferred.await()
+    }
+
+    fun onLlmModelPicked(uri: Uri?) {
+        val deferred = pendingLlm ?: return
+        pendingLlm = null
+        if (uri == null) {
+            deferred.complete(null)
+            return
+        }
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val rawName = displayName(uri)
+                    val safeName = rawName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                        .let { if (it.endsWith(".gguf", ignoreCase = true)) it else "$it.gguf" }
+                    val dir = File(context.filesDir, "llm").apply { mkdirs() }
+                    val target = File(dir, safeName)
+                    val temp = File(dir, ".$safeName.part")
+                    val input = context.contentResolver.openInputStream(uri)
+                        ?: error("Could not open the selected file.")
+                    input.use { source ->
+                        temp.outputStream().use { sink -> source.copyTo(sink, bufferSize = 1024 * 1024) }
+                    }
+                    if (temp.length() <= 0L) {
+                        temp.delete()
+                        error("The selected LLM file is empty.")
+                    }
+                    if (target.exists()) target.delete()
+                    if (!temp.renameTo(target)) {
+                        temp.copyTo(target, overwrite = true)
+                        temp.delete()
+                    }
+                    target.absolutePath
+                }
+            }
+            result.onSuccess { deferred.complete(it) }.onFailure { deferred.completeExceptionally(it) }
+        }
+    }
+
     // ── TTS model discovery ──
 
     private fun ttsCandidateDirs(): List<File> = listOf(
@@ -229,6 +308,97 @@ private class AndroidSpeechPlatform(private val context: Context) : SpeechPlatfo
 
     override fun suggestedTtsDir(): String? =
         ttsCandidateDirs().firstOrNull { TtsFiles.isComplete(it) }?.absolutePath
+
+    override suspend fun pickTtsDirectory(): String? {
+        val deferred = CompletableDeferred<String?>()
+        pendingTtsDir?.complete(null)
+        pendingTtsDir = deferred
+        val launcher = ttsDirLauncher
+        if (launcher == null) {
+            deferred.completeExceptionally(IllegalStateException("Folder picker is not ready yet."))
+        } else {
+            launcher.launch(null)
+        }
+        return deferred.await()
+    }
+
+    fun onTtsDirPicked(uri: Uri?) {
+        val deferred = pendingTtsDir ?: return
+        pendingTtsDir = null
+        if (uri == null) {
+            deferred.complete(null)
+            return
+        }
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val temp = File(context.filesDir, "tts/import-tmp-${System.currentTimeMillis()}")
+                    if (temp.exists()) temp.deleteRecursively()
+                    temp.mkdirs()
+                    try {
+                        copyDocumentTree(uri, temp)
+                        if (!TtsFiles.isComplete(temp)) {
+                            error(
+                                "Selected folder is not a complete Supertonic 3 model " +
+                                    "(needs ONNX models, tts.json, unicode_indexer.json and voice_styles).",
+                            )
+                        }
+                        val target = File(context.filesDir, "tts/supertonic-3")
+                        target.parentFile?.mkdirs()
+                        if (target.exists()) target.deleteRecursively()
+                        if (!temp.renameTo(target)) {
+                            temp.copyRecursively(target, overwrite = true)
+                            temp.deleteRecursively()
+                        }
+                        target.absolutePath
+                    } catch (t: Throwable) {
+                        temp.deleteRecursively()
+                        throw t
+                    }
+                }
+            }
+            result.onSuccess { deferred.complete(it) }.onFailure { deferred.completeExceptionally(it) }
+        }
+    }
+
+    private fun copyDocumentTree(treeUri: Uri, targetDir: File) {
+        val rootId = DocumentsContract.getTreeDocumentId(treeUri)
+        copyDocumentChildren(treeUri, rootId, targetDir)
+    }
+
+    private fun copyDocumentChildren(treeUri: Uri, parentDocId: String, targetDir: File) {
+        val resolver = context.contentResolver
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+        )
+        val cursor = resolver.query(childrenUri, projection, null, null, null)
+            ?: error("Could not list the selected folder.")
+        cursor.use { rows ->
+            while (rows.moveToNext()) {
+                val docId = rows.getString(0)
+                val rawName = rows.getString(1) ?: continue
+                val mime = rows.getString(2)
+                val safeName = rawName.replace(Regex("[/\\]"), "_")
+                if (safeName.isBlank() || safeName == "." || safeName == "..") continue
+                val child = File(targetDir, safeName)
+                if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                    child.mkdirs()
+                    copyDocumentChildren(treeUri, docId, child)
+                } else {
+                    child.parentFile?.mkdirs()
+                    val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                    val input = resolver.openInputStream(docUri)
+                        ?: error("Could not read $rawName from the selected folder.")
+                    input.use { source ->
+                        child.outputStream().use { sink -> source.copyTo(sink, bufferSize = 1024 * 1024) }
+                    }
+                }
+            }
+        }
+    }
 
     // ── On-device LLM discovery ──
 
