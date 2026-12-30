@@ -43,6 +43,8 @@ data class AgentTurnResult(
 class ToolContext(
     /** User's language for this turn: "el" or "en". */
     val language: String? = null,
+    /** Per-turn counter of tool actions, shared across calls so tools can enforce loop budgets. */
+    val toolCounts: MutableMap<String, Int> = mutableMapOf(),
     private val onProgress: suspend (message: String, fraction: Float?) -> Unit = { _, _ -> },
 ) {
     suspend fun progress(message: String, fraction: Float? = null) = onProgress(message, fraction)
@@ -53,6 +55,8 @@ data class ToolResult(
     val output: String,
     /** Short human-readable summary shown in the progress timeline. */
     val summary: String = output.take(90),
+    /** When true, the next model call is made without tools so it must answer using gathered results. */
+    val requestFinalAnswer: Boolean = false,
 )
 
 /** A callable agent tool (Pi-style minimal registry: name, description, JSON schema, handler). */
@@ -100,6 +104,9 @@ class AgentRuntime(
     ): AgentTurnResult {
         val started = TimeSource.Monotonic.markNow()
         val toolLanguage = SpeechLanguages.detect(userText)
+        val turnToolCounts = mutableMapOf<String, Int>()
+        val executedCalls = mutableMapOf<String, Int>()
+        var forceFinalAnswer = false
         val work = ArrayList<LlmMessage>(history.size + 4)
         work += history
         work += LlmMessage("user", content = userText)
@@ -112,7 +119,7 @@ class AgentRuntime(
                 val request = LlmRequest(
                     model = model,
                     messages = buildRequestMessages(systemPrompt, work),
-                    tools = tools.specs,
+                    tools = if (forceFinalAnswer) emptyList() else tools.specs,
                     maxTokens = maxTokens,
                     temperature = temperature,
                 )
@@ -139,13 +146,29 @@ class AgentRuntime(
                             continue
                         }
                         val arguments = parseArguments(call)
+                        val callKey = call.name + "|" + call.argumentsJson.trim()
+                        val seenCount = (executedCalls[callKey] ?: 0) + 1
+                        executedCalls[callKey] = seenCount
+                        if (seenCount > 2) {
+                            onEvent(AgentEvent.ToolStarted(call.id, tool.name, "Stopping repeated tool call"))
+                            onEvent(AgentEvent.ToolFinished(call.id, tool.name, false, "Repeated call blocked", 0))
+                            work += LlmMessage(
+                                "tool",
+                                content = "This exact tool call was already repeated. Do not call more tools; answer the user now using the information already gathered.",
+                                toolCallId = call.id,
+                                name = call.name,
+                            )
+                            forceFinalAnswer = true
+                            continue
+                        }
                         val toolStart = TimeSource.Monotonic.markNow()
                         val title = runCatching { tool.title(arguments) }.getOrDefault("Running ${tool.name}")
                         onEvent(AgentEvent.ToolStarted(call.id, tool.name, title))
+                        println("Athina tool: ${call.name} ${call.argumentsJson.take(200)}")
                         val result = try {
                             tool.execute(
                                 arguments,
-                                ToolContext(language = toolLanguage) { message, fraction ->
+                                ToolContext(language = toolLanguage, toolCounts = turnToolCounts) { message, fraction ->
                                     onEvent(AgentEvent.ToolProgress(call.id, message, fraction))
                                 },
                             )
@@ -172,6 +195,7 @@ class AgentRuntime(
                             val elapsed = toolStart.elapsedNow().inWholeMilliseconds
                             onEvent(AgentEvent.ToolFinished(call.id, tool.name, true, result.summary, elapsed))
                             work += LlmMessage("tool", content = result.output, toolCallId = call.id, name = tool.name)
+                            if (result.requestFinalAnswer) forceFinalAnswer = true
                         }
                     }
                     continue

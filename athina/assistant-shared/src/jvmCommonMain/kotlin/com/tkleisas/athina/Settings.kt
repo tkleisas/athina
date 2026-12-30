@@ -163,7 +163,7 @@ class SettingsStore(private val file: File) {
             if (value.isEmpty()) return UiState.DEFAULT_SYSTEM_PROMPT
             if (value in UiState.LEGACY_SYSTEM_PROMPTS) return UiState.DEFAULT_SYSTEM_PROMPT
             if (value.startsWith("You are Athina (Αθηνά), a concise voice assistant.") &&
-                !value.contains("not for weather")
+                !value.contains("Use at most 2 web_search")
             ) {
                 return UiState.DEFAULT_SYSTEM_PROMPT
             }

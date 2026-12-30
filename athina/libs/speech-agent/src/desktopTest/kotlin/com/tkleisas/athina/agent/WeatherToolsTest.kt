@@ -119,6 +119,27 @@ class WeatherToolsTest {
             assertTrue(greek.output.contains("Απάντησε σύντομα στα ελληνικά"), greek.output)
             assertEquals(Triple("Αθήνα", null, "el"), received[2])
 
+            val sharedCounts = mutableMapOf<String, Int>()
+            val loopTool = BuiltinTools.create(MemoryStore(file), weatherService = fake).single()
+            val weatherCtx = ToolContext(language = "el", toolCounts = sharedCounts) { _, _ -> }
+            val firstWeather = loopTool.execute(
+                Json.parseToJsonElement("""{"action":"get_weather","text":"Αθήνα"}""") as JsonObject,
+                weatherCtx,
+            )
+            assertTrue(!firstWeather.requestFinalAnswer)
+            val blockedSearch = loopTool.execute(
+                Json.parseToJsonElement("""{"action":"web_search","text":"καιρός Αθήνα"}""") as JsonObject,
+                ToolContext(language = "el", toolCounts = sharedCounts) { _, _ -> },
+            )
+            assertTrue(blockedSearch.requestFinalAnswer, "web_search after get_weather must force final answer")
+            assertTrue(blockedSearch.output.contains("get_weather"), blockedSearch.output)
+            assertTrue(blockedSearch.output.contains("στα ελληνικά"), blockedSearch.output)
+            val secondWeather = loopTool.execute(
+                Json.parseToJsonElement("""{"action":"get_weather","text":"Αθήνα"}""") as JsonObject,
+                ToolContext(language = "en", toolCounts = sharedCounts) { _, _ -> },
+            )
+            assertTrue(secondWeather.requestFinalAnswer)
+
             val missingFake = object : WeatherService {
                 override suspend fun weather(place: String?, location: DeviceLocation?, language: String?) =
                     WeatherResult(error = "No device location available; specify a city.")

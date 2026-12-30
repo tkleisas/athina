@@ -141,6 +141,25 @@ class AgentRuntimeTest {
     }
 
     @Test
+    fun thirdIdenticalToolCallIsBlockedAndFinalAnswerForced() = runBlocking {
+        val backend = FakeBackend(
+            mutableListOf(
+                LlmResponse(content = "", toolCalls = listOf(LlmToolCall("c1", "lookup", """{"query":"x"}"""))),
+                LlmResponse(content = "", toolCalls = listOf(LlmToolCall("c2", "lookup", """{"query":"x"}"""))),
+                LlmResponse(content = "", toolCalls = listOf(LlmToolCall("c3", "lookup", """{"query":"x"}"""))),
+                LlmResponse(content = "Final answer from prior results."),
+            ),
+        )
+        val runtime = AgentRuntime(backend, ToolRegistry(listOf(EchoTool())), maxIterations = 5)
+        val result = runtime.run("m", "sys", emptyList(), "go")
+        assertEquals("Final answer from prior results.", result.finalText)
+        assertEquals(4, backend.requests.size)
+        assertTrue(backend.requests[3].tools.isEmpty(), "final forced call must not expose tools")
+        assertEquals(3, result.newMessages.count { it.role == "tool" })
+        assertTrue(result.newMessages.last { it.role == "tool" }.content.contains("Do not call more tools"))
+    }
+
+    @Test
     fun toolContextCarriesUserLanguage() = runBlocking {
         var seenLanguage: String? = null
         val langTool = object : AgentTool {

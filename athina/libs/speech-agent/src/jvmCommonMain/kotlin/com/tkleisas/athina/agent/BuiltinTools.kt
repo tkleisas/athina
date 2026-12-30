@@ -140,6 +140,48 @@ object BuiltinTools {
             val lang = if (context.language == "el") "el" else "en"
             val greek = lang == "el"
             fun tr(en: String, el: String): String = if (greek) el else en
+            val actionCount = (context.toolCounts[action] ?: 0) + 1
+            context.toolCounts[action] = actionCount
+            if (action == "web_search" && (context.toolCounts["get_weather"] ?: 0) > 0) {
+                return ToolResult(
+                    tr(
+                        "Current weather was already retrieved with get_weather. Do not use web_search for weather; answer now using the get_weather result above.",
+                        "Ο καιρός ανακτήθηκε ήδη με το get_weather. Μη χρησιμοποιήσεις web_search για τον καιρό· απάντησε τώρα στα ελληνικά χρησιμοποιώντας το αποτέλεσμα του get_weather.",
+                    ),
+                    tr("Weather already checked", "Ο καιρός ελέγχθηκε ήδη"),
+                    requestFinalAnswer = true,
+                )
+            }
+            if (action == "get_weather" && actionCount > 1) {
+                return ToolResult(
+                    tr(
+                        "Weather was already checked for this request. Answer now using the get_weather result above.",
+                        "Ο καιρός ελέγχθηκε ήδη για αυτό το αίτημα. Απάντησε τώρα στα ελληνικά χρησιμοποιώντας το αποτέλεσμα του get_weather.",
+                    ),
+                    tr("Weather already checked", "Ο καιρός ελέγχθηκε ήδη"),
+                    requestFinalAnswer = true,
+                )
+            }
+            if (action == "web_search" && actionCount > 2) {
+                return ToolResult(
+                    tr(
+                        "Web search limit reached for this request (2 searches). Answer now using the information already gathered.",
+                        "Έφτασες το όριο αναζητήσεων για αυτό το αίτημα (2 αναζητήσεις). Απάντησε τώρα στα ελληνικά με όσα βρήκες.",
+                    ),
+                    tr("Search limit reached", "Όριο αναζήτησης"),
+                    requestFinalAnswer = true,
+                )
+            }
+            if (action == "web_fetch" && actionCount > 2) {
+                return ToolResult(
+                    tr(
+                        "Page-reading limit reached for this request (2 pages). Answer now using the information already gathered.",
+                        "Έφτασες το όριο ανάγνωσης σελίδων για αυτό το αίτημα (2 σελίδες). Απάντησε τώρα στα ελληνικά με όσα βρήκες.",
+                    ),
+                    tr("Page limit reached", "Όριο σελίδων"),
+                    requestFinalAnswer = true,
+                )
+            }
             return when (action) {
                 "get_datetime" -> {
                     val now = java.time.ZonedDateTime.now()
