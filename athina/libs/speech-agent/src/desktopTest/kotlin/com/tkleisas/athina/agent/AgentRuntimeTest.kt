@@ -155,8 +155,33 @@ class AgentRuntimeTest {
         assertEquals("Final answer from prior results.", result.finalText)
         assertEquals(4, backend.requests.size)
         assertTrue(backend.requests[3].tools.isEmpty(), "final forced call must not expose tools")
+        val finalMessages = backend.requests[3].messages
+        assertEquals("user", finalMessages.last().role)
+        assertTrue(finalMessages.last().content.contains("using ONLY the real tool data"), finalMessages.last().content)
+        assertTrue(finalMessages.last().content.contains("result for x"), "gathered tool output must be restated in final prompt")
+        assertTrue(finalMessages.last().content.contains("do not call any more tools"), finalMessages.last().content)
         assertEquals(3, result.newMessages.count { it.role == "tool" })
         assertTrue(result.newMessages.last { it.role == "tool" }.content.contains("Do not call more tools"))
+    }
+
+    @Test
+    fun finalAnswerDirectiveIsGreekAndIncludesGatheredFacts() = runBlocking {
+        val backend = FakeBackend(
+            mutableListOf(
+                LlmResponse(content = "", toolCalls = listOf(LlmToolCall("c1", "lookup", """{"query":"kalamata"}"""))),
+                LlmResponse(content = "", toolCalls = listOf(LlmToolCall("c2", "lookup", """{"query":"kalamata"}"""))),
+                LlmResponse(content = "", toolCalls = listOf(LlmToolCall("c3", "lookup", """{"query":"kalamata"}"""))),
+                LlmResponse(content = "Στην Καλαμάτα έχει 9 βαθμούς Κελσίου."),
+            ),
+        )
+        val runtime = AgentRuntime(backend, ToolRegistry(listOf(EchoTool())), maxIterations = 5)
+        val result = runtime.run("m", "sys", emptyList(), "Τι καιρό κάνει στην Καλαμάτα;")
+        assertEquals("Στην Καλαμάτα έχει 9 βαθμούς Κελσίου.", result.finalText)
+        val directive = backend.requests[3].messages.last()
+        assertEquals("user", directive.role)
+        assertTrue(directive.content.contains("Απάντησε τώρα κατευθείαν στα ελληνικά"), directive.content)
+        assertTrue(directive.content.contains("result for kalamata"), directive.content)
+        assertTrue(directive.content.contains("Μη πεις «όπως αναφέρθηκε»"), directive.content)
     }
 
     @Test

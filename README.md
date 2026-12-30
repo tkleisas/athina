@@ -13,7 +13,7 @@ See **[`athina/README.md`](athina/README.md)** for architecture, library APIs, s
 - **Hands-free wake word:** local continuous VAD + Cohere STT matcher for **«Έλα Αθηνά»**, with one-breath commands or an 8-second follow-up window, automatic pause during recording/thinking/speech, and selectable multiple on-device GGUF models. Desktop verified; Android microphone foreground-service implementation included (device QA pending).
 - **Model profiles:** On-device, Ollama, LM Studio, llama.cpp server, OpenAI, OpenRouter, DeepSeek, OpenCode Zen (OpenAI-compatible HTTP with API key + tool calling).
 - **Reusable libraries:** `athina/libs/speech-core`, `speech-stt`, `speech-tts`, `llm`, `llm-llamacpp`, `speech-agent`; plus a JVM CLI (`tools/speech-cli`) and IVR reference pipeline (`tools/ivr-demo`: WAV / 8 kHz G.711 μ-law → VAD → STT → agent → TTS → WAV + μ-law).
-- **Tests:** 61 desktop tests pass (47 library + 14 shared app logic tests, including streaming VAD, wake-word matching, language-aware tool contexts, tool-call loop guards, web search/fetch parsing and security checks, English/Greek weather formatting, Krikri tool-call fallback + loop, location context and tool loop).
+- **Tests:** 62 desktop tests pass (48 library + 14 shared app logic tests, including streaming VAD, wake-word matching, language-aware tool contexts, tool-call loop guards + restated Greek/English final-answer directives, web search/fetch parsing and security checks, English/Greek weather formatting, Krikri tool-call fallback + loop, location context and tool loop).
 
 ## Quick start
 

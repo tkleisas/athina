@@ -26,6 +26,8 @@ sealed interface AgentEvent {
         val ok: Boolean,
         val summary: String,
         val elapsedMs: Long,
+        /** Optional replacement for the progress step title after a skipped/blocked call. */
+        val finalTitle: String? = null,
     ) : AgentEvent
     data class ReplyReady(val content: String) : AgentEvent
     data class TurnFinished(val content: String, val elapsedMs: Long) : AgentEvent
@@ -57,6 +59,8 @@ data class ToolResult(
     val summary: String = output.take(90),
     /** When true, the next model call is made without tools so it must answer using gathered results. */
     val requestFinalAnswer: Boolean = false,
+    /** Optional replacement for the progress step title (e.g. when a call is skipped). */
+    val finalTitle: String? = null,
 )
 
 /** A callable agent tool (Pi-style minimal registry: name, description, JSON schema, handler). */
@@ -107,6 +111,7 @@ class AgentRuntime(
         val turnToolCounts = mutableMapOf<String, Int>()
         val executedCalls = mutableMapOf<String, Int>()
         var forceFinalAnswer = false
+        val gatheredResults = ArrayList<Pair<String, String>>()
         val work = ArrayList<LlmMessage>(history.size + 4)
         work += history
         work += LlmMessage("user", content = userText)
@@ -116,9 +121,19 @@ class AgentRuntime(
         try {
             for (iteration in 0 until maxIterations) {
                 onEvent(AgentEvent.Thinking(iteration, model))
+                val requestMessages = buildRequestMessages(systemPrompt, work).let { base ->
+                    if (forceFinalAnswer) {
+                        base + LlmMessage(
+                            "user",
+                            buildFinalAnswerDirective(toolLanguage, gatheredResults),
+                        )
+                    } else {
+                        base
+                    }
+                }
                 val request = LlmRequest(
                     model = model,
-                    messages = buildRequestMessages(systemPrompt, work),
+                    messages = requestMessages,
                     tools = if (forceFinalAnswer) emptyList() else tools.specs,
                     maxTokens = maxTokens,
                     temperature = temperature,
@@ -151,7 +166,16 @@ class AgentRuntime(
                         executedCalls[callKey] = seenCount
                         if (seenCount > 2) {
                             onEvent(AgentEvent.ToolStarted(call.id, tool.name, "Stopping repeated tool call"))
-                            onEvent(AgentEvent.ToolFinished(call.id, tool.name, false, "Repeated call blocked", 0))
+                            onEvent(
+                                AgentEvent.ToolFinished(
+                                    call.id,
+                                    tool.name,
+                                    false,
+                                    "Repeated call blocked",
+                                    0,
+                                    finalTitle = "Stopping repeated tool call",
+                                ),
+                            )
                             work += LlmMessage(
                                 "tool",
                                 content = "This exact tool call was already repeated. Do not call more tools; answer the user now using the information already gathered.",
@@ -193,9 +217,22 @@ class AgentRuntime(
                         }
                         if (result != null) {
                             val elapsed = toolStart.elapsedNow().inWholeMilliseconds
-                            onEvent(AgentEvent.ToolFinished(call.id, tool.name, true, result.summary, elapsed))
+                            onEvent(
+                                AgentEvent.ToolFinished(
+                                    call.id,
+                                    tool.name,
+                                    true,
+                                    result.summary,
+                                    elapsed,
+                                    finalTitle = result.finalTitle,
+                                ),
+                            )
                             work += LlmMessage("tool", content = result.output, toolCallId = call.id, name = tool.name)
-                            if (result.requestFinalAnswer) forceFinalAnswer = true
+                            if (result.requestFinalAnswer) {
+                                forceFinalAnswer = true
+                            } else if (result.output.isNotBlank()) {
+                                gatheredResults += call.name to result.output
+                            }
                         }
                     }
                     continue
@@ -224,6 +261,36 @@ class AgentRuntime(
 
     private fun buildRequestMessages(systemPrompt: String, work: List<LlmMessage>): List<LlmMessage> =
         if (systemPrompt.isBlank()) work else listOf(LlmMessage("system", systemPrompt)) + work
+
+    /**
+     * When tools have to be hidden to force a final reply, small local models only see their
+     * tool messages through the chat template (which can drop or de-emphasize them once the
+     * tools schema is absent). Repeat the gathered facts in a regular user message and ask
+     * explicitly for a direct spoken answer so the model states the actual numbers/details
+     * instead of replying "as mentioned".
+     */
+    private fun buildFinalAnswerDirective(language: String, results: List<Pair<String, String>>): String {
+        val greek = language == "el"
+        val facts = if (results.isEmpty()) {
+            if (greek) "Δεν υπάρχουν διαθέσιμα δεδομένα εργαλείων." else "No tool data is available."
+        } else {
+            results.joinToString("\n\n") { (_, output) ->
+                val trimmed = output.trim()
+                if (trimmed.length > 1800) trimmed.take(1800) + "…" else trimmed
+            }
+        }
+        return if (greek) {
+            "Απάντησε τώρα κατευθείαν στα ελληνικά σε 1-2 σύντομες προτάσεις, χρησιμοποιώντας ΜΟΝΟ τα πραγματικά δεδομένα παρακάτω. " +
+                "Ανέφερε συγκεκριμένα την τοποθεσία και τους αριθμούς/θερμοκρασία/κατάσταση που υπάρχουν. " +
+                "Μη πεις «όπως αναφέρθηκε», μην αναφέρεις εργαλεία και μην καλέσεις άλλα εργαλεία.\n\n" +
+                "Δεδομένα εργαλείων:\n$facts"
+        } else {
+            "Answer the user's question now in one or two short spoken sentences, using ONLY the real tool data below. " +
+                "State the concrete location and numbers/conditions it contains. " +
+                "Do not say \"as mentioned\", do not mention tools, and do not call any more tools.\n\n" +
+                "Tool data:\n$facts"
+        }
+    }
 
     private fun parseArguments(call: LlmToolCall): JsonObject {
         val raw = call.argumentsJson.trim()

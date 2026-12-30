@@ -929,6 +929,7 @@ class AppController(private val platform: SpeechPlatform) {
                     steps = state.steps.map {
                         if (it.id == "tool-${event.callId}") {
                             it.copy(
+                                title = event.finalTitle ?: it.title,
                                 state = if (event.ok) StepState.DONE else StepState.FAILED,
                                 detail = event.summary,
                                 elapsedMs = event.elapsedMs,

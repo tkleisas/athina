@@ -150,6 +150,10 @@ object BuiltinTools {
                     ),
                     tr("Weather already checked", "Ο καιρός ελέγχθηκε ήδη"),
                     requestFinalAnswer = true,
+                    finalTitle = tr(
+                        "Skipping web search (weather already checked)",
+                        "Παράλειψη αναζήτησης ιστού (ο καιρός ελέγχθηκε)",
+                    ),
                 )
             }
             if (action == "get_weather" && actionCount > 1) {
@@ -160,6 +164,10 @@ object BuiltinTools {
                     ),
                     tr("Weather already checked", "Ο καιρός ελέγχθηκε ήδη"),
                     requestFinalAnswer = true,
+                    finalTitle = tr(
+                        "Skipping duplicate weather check",
+                        "Παράλειψη δεύτερου ελέγχου καιρού",
+                    ),
                 )
             }
             if (action == "web_search" && actionCount > 2) {
@@ -170,6 +178,7 @@ object BuiltinTools {
                     ),
                     tr("Search limit reached", "Όριο αναζήτησης"),
                     requestFinalAnswer = true,
+                    finalTitle = tr("Search limit reached — answering", "Όριο αναζήτησης — τελική απάντηση"),
                 )
             }
             if (action == "web_fetch" && actionCount > 2) {
@@ -180,6 +189,7 @@ object BuiltinTools {
                     ),
                     tr("Page limit reached", "Όριο σελίδων"),
                     requestFinalAnswer = true,
+                    finalTitle = tr("Page limit reached — answering", "Όριο σελίδων — τελική απάντηση"),
                 )
             }
             return when (action) {
